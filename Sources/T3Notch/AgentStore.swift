@@ -13,14 +13,11 @@ final class AgentStore {
         case attention
     }
 
-    private enum RemoteRestoreResult: Sendable {
-        case register(
-            EnvironmentProfile,
-            EnvironmentDescriptor,
-            ServerEndpoint,
-            PairedHTTPAuthorizer
-        )
-        case placeholder(EnvironmentProfile, EnvironmentConnectionState)
+    private struct RemoteRestoreResult: Sendable {
+        let profile: EnvironmentProfile
+        let endpoint: ServerEndpoint
+        let authorizer: PairedHTTPAuthorizer
+        let descriptor: EnvironmentDescriptor?
     }
 
     var connectionState: ConnectionState = .connecting
@@ -53,8 +50,10 @@ final class AgentStore {
     /// show even with no agents running.
     private(set) var walkthrough: Walkthrough?
     private var isWalkthroughOpen = false
-    var needsOnboarding = false
     var onboardingMessage: String?
+    var needsOnboarding: Bool {
+        onboardingMessage != nil && activeThreads.isEmpty
+    }
     var environment: EnvironmentDescriptor?
     var machines: [EnvironmentSnapshot] = []
     var remoteOperationMessage: String?
@@ -71,6 +70,7 @@ final class AgentStore {
     private var scopedProjects: [String: ScopedProjectID] = [:]
     private var localEnvironmentID: EnvironmentID?
     private var dpopSigner: DPoPSigner?
+    private var remoteAuthorizers: [EnvironmentID: PairedHTTPAuthorizer] = [:]
     private var remoteRestoreInFlight = false
     private var clockTimer: Timer?
     private var celebrationTask: Task<Void, Never>?
@@ -520,16 +520,19 @@ final class AgentStore {
     }
 
     func start() async {
+        await connectLocal()
+        await restoreRemoteMachines()
+    }
+
+    private func connectLocal() async {
         let localEndpoint = ServerDiscovery.resolveEndpoint()
         self.endpoint = localEndpoint
         let localDescriptor: EnvironmentDescriptor
         do {
             localDescriptor = try await ServerDiscovery.descriptor(at: localEndpoint)
         } catch {
-            needsOnboarding = true
             onboardingMessage = "Start T3 Code and reconnect. \(error.localizedDescription)"
             connectionState = .disconnected
-            await restoreRemoteMachines()
             return
         }
         let localID = EnvironmentID(localDescriptor.environmentId)
@@ -543,7 +546,6 @@ final class AgentStore {
                 try KeychainStore.saveToken(minted)
                 token = minted
             } catch {
-                needsOnboarding = true
                 onboardingMessage =
                     "Could not mint a token automatically.\n\nRun:\n  \(TokenMinting.command)\n\nand paste it here.\n\n\(error.localizedDescription)"
                 connectionState = .unauthorized
@@ -556,14 +558,13 @@ final class AgentStore {
         do {
             _ = try await TokenMinting.verifyToken(token: token, endpoint: localEndpoint)
         } catch {
-            needsOnboarding = true
             onboardingMessage =
                 "Saved token was rejected. Paste a fresh token from:\n  \(TokenMinting.command)\n\n\(error.localizedDescription)"
             connectionState = .unauthorized
             return
         }
 
-        needsOnboarding = false
+        onboardingMessage = nil
         coordinator.register(
             profile: EnvironmentProfile(
                 environmentID: localID,
@@ -577,7 +578,6 @@ final class AgentStore {
         )
         connectionState = .connecting
         startMergeWatch()
-        await restoreRemoteMachines()
     }
 
     private func restoreRemoteMachines() async {
@@ -616,62 +616,63 @@ final class AgentStore {
             return
         }
         guard let signer = dpopSigner else { return }
-        let vault = remoteVault
         let results = await withTaskGroup(
-            of: RemoteRestoreResult?.self,
+            of: RemoteRestoreResult.self,
             returning: [RemoteRestoreResult].self
         ) { group in
-            for profile in profiles where profile.enabled {
+            for profile in profiles where profile.enabled && profile.source == .direct {
+                let id = profile.environmentID
+                guard let endpoint = profile.directEndpoint,
+                      let credential = document.environmentCredentials[id.rawValue]
+                else {
+                    installPlaceholder(profile: profile, state: .needsPairing)
+                    continue
+                }
+                let authorizer = remoteAuthorizers[id] ?? PairedHTTPAuthorizer(
+                    profile: profile, credential: credential, signer: signer, vault: remoteVault
+                )
+                remoteAuthorizers[id] = authorizer
                 group.addTask {
-                    guard profile.source == .direct else { return nil }
-                    guard let endpoint = profile.directEndpoint,
-                          let credential = document.environmentCredentials[
-                            profile.environmentID.rawValue
-                          ]
-                    else {
-                        return .placeholder(profile, .needsPairing)
-                    }
-                    let authorizer = PairedHTTPAuthorizer(
-                        profile: profile, credential: credential, signer: signer, vault: vault
-                    )
                     let descriptor = try? await T3HTTPClient(
                         endpoint: endpoint,
                         authorizer: NoHTTPAuthorizer()
                     ).fetchEnvironment()
-                    guard let descriptor else { return .placeholder(profile, .offline(nil)) }
-                    guard descriptor.orchestrationProtocolVersion == 2 else {
-                        return .placeholder(profile, .incompatible(RemotePairingError.incompatibleProtocol.localizedDescription))
-                    }
-                    guard descriptor.environmentId == profile.environmentID.rawValue
-                    else {
-                        return .placeholder(
-                            profile,
-                            .incompatible("The endpoint reports a different environment.")
-                        )
-                    }
-                    return .register(profile, descriptor, endpoint, authorizer)
+                    return RemoteRestoreResult(
+                        profile: profile, endpoint: endpoint, authorizer: authorizer, descriptor: descriptor
+                    )
                 }
             }
 
             var resolved: [RemoteRestoreResult] = []
             for await result in group {
-                if let result { resolved.append(result) }
+                resolved.append(result)
             }
             return resolved
         }
 
+        let currentProfiles = profileStore.load()
         for result in results {
-            switch result {
-            case let .register(profile, descriptor, endpoint, authorizer):
-                coordinator.register(
-                    profile: profile,
-                    descriptor: descriptor,
-                    endpoint: endpoint,
-                    authorizer: authorizer
-                )
-            case let .placeholder(profile, state):
-                installPlaceholder(profile: profile, state: state)
+            let profile = result.profile
+            guard currentProfiles.contains(profile),
+                  remoteAuthorizers[profile.environmentID] === result.authorizer else { continue }
+            guard let descriptor = result.descriptor else {
+                installPlaceholder(profile: profile, state: .offline(nil))
+                continue
             }
+            guard descriptor.orchestrationProtocolVersion == 2 else {
+                installPlaceholder(
+                    profile: profile,
+                    state: .incompatible(RemotePairingError.incompatibleProtocol.localizedDescription)
+                )
+                continue
+            }
+            guard descriptor.environmentId == profile.environmentID.rawValue else {
+                installPlaceholder(profile: profile, state: .incompatible("The endpoint reports a different environment."))
+                continue
+            }
+            coordinator.register(
+                profile: profile, descriptor: descriptor, endpoint: result.endpoint, authorizer: result.authorizer
+            )
         }
     }
 
@@ -733,7 +734,7 @@ final class AgentStore {
                 _ = try await ServerDiscovery.descriptor(at: endpoint)
                 _ = try await TokenMinting.verifyToken(token: token, endpoint: endpoint)
                 try KeychainStore.saveToken(token)
-                needsOnboarding = false
+                onboardingMessage = nil
                 await start()
             } catch {
                 onboardingMessage = "Token rejected: \(error.localizedDescription)"
@@ -773,13 +774,15 @@ final class AgentStore {
             $0.environmentCredentials[result.profile.environmentID.rawValue] = result.credential
         }
         snapshotsByEnvironment.removeValue(forKey: result.profile.environmentID)
+        let authorizer = PairedHTTPAuthorizer(
+            profile: result.profile, credential: result.credential, signer: signer, vault: remoteVault
+        )
+        remoteAuthorizers[result.profile.environmentID] = authorizer
         coordinator.register(
             profile: result.profile,
             descriptor: result.descriptor,
             endpoint: target.endpoint,
-            authorizer: PairedHTTPAuthorizer(
-                profile: result.profile, credential: result.credential, signer: signer, vault: remoteVault
-            )
+            authorizer: authorizer
         )
     }
 
@@ -814,6 +817,7 @@ final class AgentStore {
         do {
             try profileStore.remove(environmentID)
             try remoteVault.removeEnvironment(environmentID)
+            remoteAuthorizers.removeValue(forKey: environmentID)
             coordinator.remove(environmentID)
             snapshotsByEnvironment.removeValue(forKey: environmentID)
             rebuildFlattenedWorld()
@@ -959,8 +963,9 @@ final class AgentStore {
             if snapshot.profile.source == .local {
                 connectionState = legacyConnectionState(snapshot.connectionState)
                 if snapshot.connectionState == .unauthorized {
-                    needsOnboarding = true
                     onboardingMessage = "Session expired. Paste a new bearer token."
+                } else if snapshot.connectionState == .connected {
+                    onboardingMessage = nil
                 }
             }
             rebuildFlattenedWorld()
