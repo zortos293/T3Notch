@@ -28,6 +28,10 @@ public struct ScopedThreadID: Hashable, Codable, Sendable {
             + "."
             + Data(threadID.utf8).base64URLEncodedString()
     }
+
+    public func link(baseURL: URL) -> URL {
+        baseURL.appending(component: environmentID.rawValue).appending(component: threadID)
+    }
 }
 
 public struct ScopedProjectID: Hashable, Codable, Sendable {
@@ -59,7 +63,6 @@ public struct ScopedRequestID: Hashable, Sendable {
 public enum EnvironmentSource: String, Codable, Sendable, CaseIterable {
     case local
     case direct
-    case t3Connect
 }
 
 public struct EnvironmentProfile: Identifiable, Codable, Sendable, Equatable {
@@ -87,6 +90,19 @@ public struct EnvironmentProfile: Identifiable, Codable, Sendable, Equatable {
         self.enabled = enabled
         self.allowsInsecureHTTP = allowsInsecureHTTP
     }
+
+    public init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        let imported = try values.decode(String.self, forKey: .source) == "t3Connect"
+        self.init(
+            environmentID: try values.decode(EnvironmentID.self, forKey: .environmentID),
+            label: try values.decode(String.self, forKey: .label),
+            directEndpoint: imported ? nil : try values.decodeIfPresent(ServerEndpoint.self, forKey: .directEndpoint),
+            source: imported ? .direct : try values.decode(EnvironmentSource.self, forKey: .source),
+            enabled: try values.decode(Bool.self, forKey: .enabled),
+            allowsInsecureHTTP: imported ? false : try values.decode(Bool.self, forKey: .allowsInsecureHTTP)
+        )
+    }
 }
 
 public enum EnvironmentConnectionState: Equatable, Sendable {
@@ -103,20 +119,17 @@ public struct EnvironmentSnapshot: Sendable {
     public let profile: EnvironmentProfile
     public let descriptor: EnvironmentDescriptor?
     public let connectionState: EnvironmentConnectionState
-    public let activeAccessPath: EnvironmentSource
     public let shell: ShellSnapshot?
 
     public init(
         profile: EnvironmentProfile,
         descriptor: EnvironmentDescriptor?,
         connectionState: EnvironmentConnectionState,
-        activeAccessPath: EnvironmentSource,
         shell: ShellSnapshot?
     ) {
         self.profile = profile
         self.descriptor = descriptor
         self.connectionState = connectionState
-        self.activeAccessPath = activeAccessPath
         self.shell = shell
     }
 }

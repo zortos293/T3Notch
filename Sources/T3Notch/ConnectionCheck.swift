@@ -43,28 +43,20 @@ final class ConnectionCheck {
 
         // 1. Discovery.
         set("server", .running)
-        let endpoint = await ServerDiscovery.resolveEndpoint()
+        let endpoint = ServerDiscovery.resolveEndpoint()
         set("server", .passed("\(endpoint.host):\(endpoint.port)"))
 
         // 2. Reachability, which is what tells a stopped server from a bad token.
         set("reach", .running)
-        guard await ServerDiscovery.isReachable(endpoint) else {
-            set(
-                "reach",
-                .failed("Nothing answered on \(endpoint.host):\(endpoint.port). Is T3 Code running?")
-            )
-            failRemaining(after: "reach")
-            return
-        }
         var environmentLabel: String?
         do {
-            let environment = try await T3HTTPClient(endpoint: endpoint, token: "")
-                .fetchEnvironment()
+            let environment = try await ServerDiscovery.descriptor(at: endpoint)
             environmentLabel = environment.label
             set("reach", .passed(environment.label ?? "reachable"))
         } catch {
-            // Reachable but unreadable is still progress worth distinguishing.
-            set("reach", .passed("reachable, environment details unavailable"))
+            set("reach", .failed(error.localizedDescription))
+            failRemaining(after: "reach")
+            return
         }
 
         // 3. Token: whatever is in the Keychain, else mint a fresh one.
@@ -81,7 +73,7 @@ final class ConnectionCheck {
                     "token",
                     .failed(
                         "Could not mint one: \(error.localizedDescription)\n"
-                            + "Run: t3 auth session issue --token-only"
+                            + "Run: \(TokenMinting.command)"
                     )
                 )
                 failRemaining(after: "token")
@@ -118,7 +110,7 @@ final class ConnectionCheck {
             set(
                 "read",
                 .failed(
-                    "\(error.localizedDescription)\nRun: t3 auth session issue --token-only"
+                    "\(error.localizedDescription)\nRun: \(TokenMinting.command)"
                 )
             )
         }

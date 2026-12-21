@@ -15,7 +15,7 @@ struct TransportTests {
     /// context for the rest of the session.
     @Test func focusChangeDoesNotEndAnOpenDetailStream() async throws {
         let transport = PollingTransport(
-            client: T3HTTPClient(endpoint: ServerEndpoint(), token: "test")
+            client: T3HTTPClient(endpoint: ServerEndpoint(port: 1), authorizer: BearerHTTPAuthorizer(token: "test"))
         )
         defer { transport.stop() }
 

@@ -1,6 +1,5 @@
 {
   "snapshotSequence": 12,
-  "updatedAt": "2026-07-26T15:00:00.000Z",
   "projects": [
     {
       "id": "proj_1",
@@ -15,60 +14,48 @@
       "id": "thr_running",
       "projectId": "proj_1",
       "title": "Add login",
-      "modelSelection": { "instanceId": "claude", "model": "claude-opus" },
-      "runtimeMode": "full-access",
-      "latestTurn": {
-        "turnId": "turn_1",
-        "state": "running",
-        "requestedAt": "2026-07-26T14:59:00.000Z",
-        "startedAt": "2026-07-26T14:59:01.000Z",
-        "completedAt": null,
-        "assistantMessageId": null
+      "modelSelection": {
+        "instanceId": "claude",
+        "model": "claude-opus"
       },
+      "runtimeMode": "full-access",
       "createdAt": "2026-07-26T14:50:00.000Z",
       "updatedAt": "2026-07-26T15:00:00.000Z",
       "archivedAt": null,
       "settledAt": null,
-      "session": {
-        "threadId": "thr_running",
-        "status": "running",
-        "providerName": "claude",
-        "activeTurnId": "turn_1",
-        "lastError": null,
-        "updatedAt": "2026-07-26T15:00:00.000Z"
-      },
       "latestUserMessageAt": "2026-07-26T14:59:00.000Z",
-      "hasPendingApprovals": false,
-      "hasPendingUserInput": false,
-      "hasActionableProposedPlan": false
+      "hasActionableProposedPlan": false,
+      "status": "running",
+      "latestRunId": "turn_1",
+      "activeRunId": "turn_1",
+      "latestRunRequestedAt": "2026-07-26T14:59:00.000Z",
+      "latestRunStartedAt": "2026-07-26T14:59:01.000Z",
+      "pendingRuntimeRequest": null
     },
     {
       "id": "thr_approval",
       "projectId": "proj_1",
       "title": "Needs shell",
-      "modelSelection": { "instanceId": "codex", "model": "gpt-5" },
-      "latestTurn": {
-        "turnId": "turn_2",
-        "state": "running",
-        "requestedAt": "2026-07-26T14:58:00.000Z",
-        "startedAt": "2026-07-26T14:58:01.000Z",
-        "completedAt": null,
-        "assistantMessageId": null
+      "modelSelection": {
+        "instanceId": "codex",
+        "model": "gpt-5"
       },
       "createdAt": "2026-07-26T14:40:00.000Z",
       "updatedAt": "2026-07-26T14:59:30.000Z",
       "archivedAt": null,
-      "session": {
-        "threadId": "thr_approval",
-        "status": "running",
-        "providerName": "codex",
-        "activeTurnId": "turn_2",
-        "lastError": null,
-        "updatedAt": "2026-07-26T14:59:30.000Z"
-      },
-      "hasPendingApprovals": true,
-      "hasPendingUserInput": false,
-      "hasActionableProposedPlan": false
+      "hasActionableProposedPlan": false,
+      "status": "running",
+      "latestRunId": "turn_2",
+      "activeRunId": "turn_2",
+      "latestRunRequestedAt": "2026-07-26T14:58:00.000Z",
+      "latestRunStartedAt": "2026-07-26T14:58:01.000Z",
+      "pendingRuntimeRequest": {
+        "id": "req_1",
+        "kind": "command",
+        "createdAt": "2026-07-26T14:59:30.000Z"
+      }
     }
-  ]
+  ],
+  "schemaVersion": 2,
+  "archivedThreads": []
 }

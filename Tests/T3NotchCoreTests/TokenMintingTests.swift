@@ -1,37 +1,27 @@
-@testable import T3NotchCore
+import Foundation
 import Testing
+@testable import T3NotchCore
 
 @Suite("TokenMinting")
 struct TokenMintingTests {
-    @Test
-    func preservesTheLoginShellPathAndRemovesDuplicates() {
-        let path = TokenMinting.mergedCommandSearchPath(
-            loginShellPath: "/Users/example/.nvm/current/bin:/opt/homebrew/bin:/usr/bin",
-            processPath: "/usr/bin:/bin:/opt/homebrew/bin",
-            homeDirectory: "/Users/example"
+    @Test func prefersTheDesktopLauncherOverPATH() {
+        let cli = TokenMinting.executable(
+            home: URL(filePath: "/home"), base: URL(filePath: "/custom"),
+            path: "/other/bin", isExecutable: { _ in true }
         )
-        let components = path.split(separator: ":").map(String.init)
-
-        #expect(components.first == "/Users/example/.nvm/current/bin")
-        #expect(components.contains("/Users/example/.volta/bin"))
-        #expect(components.contains("/opt/homebrew/bin"))
-        #expect(components.filter { $0 == "/opt/homebrew/bin" }.count == 1)
-        #expect(components.filter { $0 == "/usr/bin" }.count == 1)
+        #expect(cli?.path == "/custom/bin/t3")
+        #expect(TokenMinting.command == "t3 auth session issue --label T3Notch --token-only --scope orchestration:read --scope orchestration:operate")
     }
 
-    @Test
-    func suppliesNodeAndSystemFallbackLocations() {
-        let path = TokenMinting.mergedCommandSearchPath(
-            loginShellPath: nil,
-            processPath: nil,
-            homeDirectory: "/Users/example"
+    @Test func usesInstalledCLIWithoutRunningAShellOrDownloadingPackages() {
+        let cli = TokenMinting.executable(
+            home: URL(filePath: "/home"), base: URL(filePath: "/custom"),
+            path: ".:relative:/other/bin", isExecutable: { !$0.hasPrefix("/home") && !$0.hasPrefix("/custom") }
         )
-        let components = path.split(separator: ":").map(String.init)
-
-        #expect(components.contains("/Users/example/.local/bin"))
-        #expect(components.contains("/opt/homebrew/bin"))
-        #expect(components.contains("/usr/local/bin"))
-        #expect(components.contains("/usr/bin"))
-        #expect(components.contains("/bin"))
+        #expect(cli?.path == "/other/bin/t3")
+        #expect(TokenMinting.executable(
+            home: URL(filePath: "/home"), base: URL(filePath: "/custom"),
+            path: "", isExecutable: { _ in false }
+        ) == nil)
     }
 }

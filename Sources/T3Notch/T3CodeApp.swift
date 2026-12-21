@@ -18,20 +18,9 @@ enum T3CodeApp {
 
     static var isRunning: Bool { running != nil }
 
-    /// Brings it forward. Returns false when it is not running, so the caller can
-    /// fall back to the web UI rather than silently doing nothing.
-    @discardableResult
-    static func activate() -> Bool {
-        guard let app = running else { return false }
-        // `NSRunningApplication.activate()` is ignored unless the caller is itself
-        // active, which the non-activating notch panel never is. Asking
-        // LaunchServices raises it the way `open -a` does.
-        if let url = app.bundleURL {
-            let configuration = NSWorkspace.OpenConfiguration()
-            configuration.activates = true
-            NSWorkspace.shared.openApplication(at: url, configuration: configuration)
-            return true
-        }
-        return app.activate(options: [.activateAllWindows])
+    static var threadBaseURL: URL? {
+        guard let app = running else { return nil }
+        let scheme = app.bundleIdentifier == bundleIdentifiers.first ? "t3code" : "t3code-dev"
+        return URL(string: "\(scheme)://threads/")
     }
 }

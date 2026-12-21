@@ -1,169 +1,65 @@
 import Foundation
 
 public enum TokenMinting {
+    static let arguments = ["auth", "session", "issue", "--label", "T3Notch", "--token-only"]
+        + RemotePairingClient.scopes.flatMap { ["--scope", $0] }
+    public static let command = (["t3"] + arguments).joined(separator: " ")
+
     public enum Error: Swift.Error, LocalizedError {
-        case commandFailed(String)
-        case emptyToken
+        case unavailable
+        case commandFailed
 
         public var errorDescription: String? {
             switch self {
-            case let .commandFailed(message):
-                return message
-            case .emptyToken:
-                return "Token command returned empty output"
+            case .unavailable: "Open T3 Code or install its t3 CLI."
+            case .commandFailed: "The t3 CLI could not issue a session."
             }
         }
     }
 
-    /// Try `t3` on PATH, then `npx -y t3@latest`.
+    static func executable(
+        home: URL, base: URL, path: String,
+        isExecutable: (String) -> Bool = FileManager.default.isExecutableFile
+    ) -> URL? {
+        let directories = [base.appending(path: "bin").path, home.appending(path: ".local/bin").path]
+            + path.split(separator: ":").map(String.init) + ["/opt/homebrew/bin", "/usr/local/bin"]
+        return directories.lazy.filter { $0.hasPrefix("/") }
+            .map { URL(fileURLWithPath: $0).appending(path: "t3") }
+            .first { isExecutable($0.path) }
+    }
+
     public static func mintToken() async throws -> String {
-        // Apps opened from Finder inherit macOS's minimal launchd PATH rather than
-        // the PATH configured by the user's shell. Resolve it once so Homebrew,
-        // nvm, fnm, Volta and similar Node installations remain discoverable.
-        let environment = commandEnvironment()
-        if let token = try? await runTokenCommand(
-            ["t3", "auth", "session", "issue", "--token-only"],
-            environment: environment
-        ) {
-            return token
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let base = ServerDiscovery.baseDirectory(home: home)
+        let path = ProcessInfo.processInfo.environment["PATH"] ?? ""
+        guard let cli = executable(home: home, base: base, path: path) else {
+            throw Error.unavailable
         }
-        return try await runTokenCommand(
-            ["npx", "-y", "t3@latest", "auth", "session", "issue", "--token-only"],
-            environment: environment
-        )
+        return try await mintToken(cli: cli, base: base, environment: ProcessInfo.processInfo.environment)
     }
 
-    public static func verifyToken(
-        token: String,
-        endpoint: ServerEndpoint,
-        session: URLSession = .shared
-    ) async throws -> ShellSnapshot {
-        let client = T3HTTPClient(endpoint: endpoint, token: token, session: session)
-        return try await client.fetchShell()
-    }
-
-    private static func runTokenCommand(
-        _ arguments: [String],
-        environment: [String: String]
-    ) async throws -> String {
-        try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                do {
-                    let process = Process()
-                    process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-                    process.arguments = arguments
-                    process.environment = environment
-                    let stdout = Pipe()
-                    let stderr = Pipe()
-                    process.standardOutput = stdout
-                    process.standardError = stderr
-                    try process.run()
-                    process.waitUntilExit()
-                    let outData = stdout.fileHandleForReading.readDataToEndOfFile()
-                    let errData = stderr.fileHandleForReading.readDataToEndOfFile()
-                    let out = String(data: outData, encoding: .utf8)?
-                        .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    let err = String(data: errData, encoding: .utf8)?
-                        .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    guard process.terminationStatus == 0 else {
-                        continuation.resume(
-                            throwing: Error.commandFailed(err.isEmpty ? out : err)
-                        )
-                        return
-                    }
-                    // Token-only output should be a single line.
-                    let token = out.split(whereSeparator: \.isNewline)
-                        .map(String.init)
-                        .first(where: { !$0.isEmpty && !$0.hasPrefix("[") })
-                        ?? out
-                    guard !token.isEmpty else {
-                        continuation.resume(throwing: Error.emptyToken)
-                        return
-                    }
-                    continuation.resume(returning: token)
-                } catch {
-                    continuation.resume(throwing: error)
-                }
-            }
-        }
-    }
-
-    private static func commandEnvironment() -> [String: String] {
-        var environment = ProcessInfo.processInfo.environment
-        let shellPath = loginShellSearchPath(environment: environment)
-        environment["PATH"] = mergedCommandSearchPath(
-            loginShellPath: shellPath,
-            processPath: environment["PATH"],
-            homeDirectory: environment["HOME"]
-        )
-        return environment
-    }
-
-    /// Ask the user's interactive login shell for PATH. `-i` matters for Node
-    /// managers commonly initialized from .zshrc; `-l` also loads .zprofile.
-    private static func loginShellSearchPath(
-        environment: [String: String]
-    ) -> String? {
-        let requestedShell = environment["SHELL"] ?? "/bin/zsh"
-        let shell = FileManager.default.isExecutableFile(atPath: requestedShell)
-            ? requestedShell
-            : "/bin/zsh"
-        let marker = "__T3NOTCH_PATH__"
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: shell)
-        process.arguments = ["-lic", "printf '\\n\(marker)%s\\n' \"$PATH\""]
-        process.environment = environment
-        process.standardInput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        let stdout = Pipe()
-        process.standardOutput = stdout
-
-        do {
+    static func mintToken(cli: URL, base: URL, environment: [String: String]) async throws -> String {
+        try await Task.detached {
+            let process = Process()
+            process.executableURL = cli
+            process.environment = environment
+            process.arguments = arguments + ["--base-dir", base.path]
+            process.standardInput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            let output = Pipe()
+            process.standardOutput = output
             try process.run()
+            let data = output.fileHandleForReading.readDataToEndOfFile()
             process.waitUntilExit()
-        } catch {
-            return nil
-        }
-        guard process.terminationStatus == 0 else { return nil }
-
-        let output = String(
-            data: stdout.fileHandleForReading.readDataToEndOfFile(),
-            encoding: .utf8
-        ) ?? ""
-        return output.split(whereSeparator: \.isNewline)
-            .reversed()
-            .first(where: { $0.hasPrefix(marker) })
-            .map { String($0.dropFirst(marker.count)) }
+            guard process.terminationStatus == 0,
+                  let token = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !token.isEmpty, !token.contains(where: \.isWhitespace)
+            else { throw Error.commandFailed }
+            return token
+        }.value
     }
 
-    static func mergedCommandSearchPath(
-        loginShellPath: String?,
-        processPath: String?,
-        homeDirectory: String?
-    ) -> String {
-        var candidates: [String] = []
-        candidates.append(contentsOf: pathComponents(loginShellPath))
-        if let homeDirectory, !homeDirectory.isEmpty {
-            candidates.append(contentsOf: [
-                "\(homeDirectory)/.local/bin",
-                "\(homeDirectory)/.volta/bin",
-                "\(homeDirectory)/.asdf/shims",
-                "\(homeDirectory)/.bun/bin",
-                "\(homeDirectory)/.npm-global/bin",
-            ])
-        }
-        candidates.append(contentsOf: ["/opt/homebrew/bin", "/usr/local/bin"])
-        candidates.append(contentsOf: pathComponents(processPath))
-        candidates.append(contentsOf: ["/usr/bin", "/bin", "/usr/sbin", "/sbin"])
-
-        var seen: Set<String> = []
-        return candidates
-            .filter { !$0.isEmpty && seen.insert($0).inserted }
-            .joined(separator: ":")
-    }
-
-    private static func pathComponents(_ path: String?) -> [String] {
-        path?.split(separator: ":", omittingEmptySubsequences: true)
-            .map(String.init) ?? []
+    public static func verifyToken(token: String, endpoint: ServerEndpoint) async throws -> ShellSnapshot {
+        try await T3HTTPClient(endpoint: endpoint, authorizer: BearerHTTPAuthorizer(token: token)).fetchShell()
     }
 }

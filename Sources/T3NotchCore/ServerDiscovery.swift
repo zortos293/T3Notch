@@ -91,60 +91,44 @@ public struct ServerEndpoint: Codable, Sendable, Equatable, Hashable {
 public enum ServerDiscovery {
     public static let defaultPort = 3773
 
-    /// Probe port 3773 first; fall back to `~/.t3/userdata/server-runtime.json`.
+    static func baseDirectory(home: URL) -> URL {
+        if let path = ProcessInfo.processInfo.environment["T3CODE_HOME"], path.hasPrefix("/") {
+            return URL(fileURLWithPath: path)
+        }
+        return home.appending(path: ".t3")
+    }
+
     public static func resolveEndpoint(
-        home: URL = FileManager.default.homeDirectoryForCurrentUser,
-        session: URLSession = .shared
-    ) async -> ServerEndpoint {
-        let primary = ServerEndpoint(port: defaultPort)
-        if await isReachable(primary, session: session) {
-            return primary
-        }
-        if let fromFile = readRuntimePort(home: home) {
-            let candidate = ServerEndpoint(port: fromFile)
-            if await isReachable(candidate, session: session) {
-                return candidate
-            }
-        }
-        return primary
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> ServerEndpoint {
+        ServerEndpoint(port: readRuntimePort(base: baseDirectory(home: home)) ?? defaultPort)
     }
 
-    public static func isReachable(
-        _ endpoint: ServerEndpoint,
-        session: URLSession = .shared
-    ) async -> Bool {
-        let url = endpoint.baseURL.appendingPathComponent(".well-known/t3/environment")
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 1.5
-        request.httpMethod = "GET"
-        do {
-            let (_, response) = try await session.data(for: request)
-            guard let http = response as? HTTPURLResponse else { return false }
-            return (200..<500).contains(http.statusCode)
-        } catch {
-            return false
+    public static func descriptor(at endpoint: ServerEndpoint, session: URLSession = .shared) async throws -> EnvironmentDescriptor {
+        let descriptor = try await T3HTTPClient(endpoint: endpoint, authorizer: NoHTTPAuthorizer(), session: session)
+            .fetchEnvironment()
+        guard !descriptor.environmentId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw RemotePairingError.environmentIdentityMissing
         }
+        guard descriptor.orchestrationProtocolVersion == 2 else {
+            throw RemotePairingError.incompatibleProtocol
+        }
+        return descriptor
     }
 
-    public static func readRuntimePort(home: URL) -> Int? {
-        let path = home
-            .appendingPathComponent(".t3")
-            .appendingPathComponent("userdata")
-            .appendingPathComponent("server-runtime.json")
+    static func readRuntimePort(base: URL) -> Int? {
+        struct Runtime: Decodable {
+            let pid: Int32
+            let port: Int
+        }
+        let path = base.appending(path: "userdata/server-runtime.json")
         guard let data = try? Data(contentsOf: path),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+              let runtime = try? JSONDecoder().decode(Runtime.self, from: data),
+              runtime.pid > 0, kill(runtime.pid, 0) == 0,
+              (1...65535).contains(runtime.port)
         else {
             return nil
         }
-        if let port = json["port"] as? Int {
-            return port
-        }
-        if let port = json["port"] as? Double {
-            return Int(port)
-        }
-        if let nested = json["server"] as? [String: Any], let port = nested["port"] as? Int {
-            return port
-        }
-        return nil
+        return runtime.port
     }
 }
