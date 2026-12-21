@@ -67,7 +67,6 @@ public final class MultiEnvironmentCoordinator: @unchecked Sendable {
                     profile: $0.profile,
                     descriptor: $0.descriptor,
                     connectionState: $0.state,
-                    activeAccessPath: $0.profile.source,
                     shell: $0.shell
                 )
             }
@@ -124,15 +123,14 @@ public final class MultiEnvironmentCoordinator: @unchecked Sendable {
             session.updateState(environmentState)
             self.emit(session)
         }
-        transport.onRepeatedFailure = { [weak self, weak session] in
-            guard let self, let session else { return }
-            self.emit(session)
-        }
         let (previous, focused) = state.withLock {
             state -> (Session?, ScopedThreadID?) in
             let previous = state.sessions.updateValue(session, forKey: profile.environmentID)
             session.transport.setExpanded(state.expanded)
             if state.focused?.environmentID == profile.environmentID {
+                state.detailTask?.cancel()
+                state.detailTask = nil
+                state.detailGeneration &+= 1
                 session.transport.setFocusedThread(state.focused?.threadID)
             }
             return (previous, state.focused)
@@ -156,13 +154,16 @@ public final class MultiEnvironmentCoordinator: @unchecked Sendable {
     public func snapshots() -> [EnvironmentSnapshot] {
         state.withLock { state in
             state.sessions.values.map(makeSnapshot).sorted {
-                sourcePriority($0.activeAccessPath) < sourcePriority($1.activeAccessPath)
+                sourcePriority($0.profile.source) < sourcePriority($1.profile.source)
             }
         }
     }
 
     public func setFocusedThread(_ focused: ScopedThreadID?) {
         let detailSource: (PollingTransport, ScopedThreadID, Int)? = state.withLock { state in
+            if state.focused == focused && (focused == nil || state.detailTask != nil) {
+                return nil
+            }
             state.detailTask?.cancel()
             state.detailTask = nil
             state.detailGeneration &+= 1
@@ -297,7 +298,6 @@ public final class MultiEnvironmentCoordinator: @unchecked Sendable {
         switch source {
         case .local: 0
         case .direct: 1
-        case .t3Connect: 2
         }
     }
 }

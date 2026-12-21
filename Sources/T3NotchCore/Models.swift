@@ -6,19 +6,6 @@ public struct ShellSnapshot: Codable, Sendable, Equatable {
     public var snapshotSequence: Int
     public var projects: [ProjectShell]
     public var threads: [ThreadShell]
-    public var updatedAt: String
-
-    public init(
-        snapshotSequence: Int,
-        projects: [ProjectShell],
-        threads: [ThreadShell],
-        updatedAt: String
-    ) {
-        self.snapshotSequence = snapshotSequence
-        self.projects = projects
-        self.threads = threads
-        self.updatedAt = updatedAt
-    }
 }
 
 public struct ProjectShell: Codable, Sendable, Equatable, Identifiable {
@@ -57,63 +44,38 @@ public struct ModelSelection: Codable, Sendable, Equatable {
     public var displayName: String { model }
 }
 
-public struct Session: Codable, Sendable, Equatable {
-    public var threadId: String?
-    public var status: String
-    public var providerName: String?
-    public var providerInstanceId: String?
-    public var runtimeMode: String?
-    public var activeTurnId: String?
-    public var lastError: String?
-    public var updatedAt: String?
+public struct PendingRuntimeRequest: Codable, Sendable, Equatable {
+    public let id: String
+    public let kind: String
 
-    public init(
-        threadId: String? = nil,
-        status: String,
-        providerName: String? = nil,
-        providerInstanceId: String? = nil,
-        runtimeMode: String? = nil,
-        activeTurnId: String? = nil,
-        lastError: String? = nil,
-        updatedAt: String? = nil
-    ) {
-        self.threadId = threadId
-        self.status = status
-        self.providerName = providerName
-        self.providerInstanceId = providerInstanceId
-        self.runtimeMode = runtimeMode
-        self.activeTurnId = activeTurnId
-        self.lastError = lastError
-        self.updatedAt = updatedAt
+    public init(id: String, kind: String) {
+        self.id = id
+        self.kind = kind
     }
-}
 
-public struct LatestTurn: Codable, Sendable, Equatable {
-    public var turnId: String
-    public var state: String
-    public var requestedAt: String?
-    public var startedAt: String?
-    public var completedAt: String?
-    public var assistantMessageId: String?
-
-    public init(
-        turnId: String,
-        state: String,
-        requestedAt: String? = nil,
-        startedAt: String? = nil,
-        completedAt: String? = nil,
-        assistantMessageId: String? = nil
-    ) {
-        self.turnId = turnId
-        self.state = state
-        self.requestedAt = requestedAt
-        self.startedAt = startedAt
-        self.completedAt = completedAt
-        self.assistantMessageId = assistantMessageId
+    var isApproval: Bool {
+        ["command", "file-read", "file-change", "mcp-elicitation", "permission"].contains(kind)
     }
 }
 
 public struct ThreadShell: Codable, Sendable, Equatable, Identifiable {
+    public struct BackgroundTask: Codable, Sendable, Equatable {
+        let taskId: String
+        let kind: String
+        let awaited: Bool?
+        let needsUserAction: Bool?
+    }
+
+    public struct PullRequest: Codable, Sendable, Equatable {
+        public struct Snapshot: Codable, Sendable, Equatable {
+            public let headBranch: String
+            public let baseBranch: String
+            public let state: String
+            public let mergedAt: String?
+        }
+        public let snapshot: Snapshot?
+    }
+
     public var id: String
     public var projectId: String
     public var title: String
@@ -122,200 +84,143 @@ public struct ThreadShell: Codable, Sendable, Equatable, Identifiable {
     public var interactionMode: String?
     public var branch: String?
     public var worktreePath: String?
-    public var latestTurn: LatestTurn?
+    public var status: String
+    public var latestRunId: String?
+    public var activeRunId: String?
+    public var latestRunStartedAt: String?
+    public var latestRunRequestedAt: String?
+    public var latestRunCompletedAt: String?
+    public var activityRunStatus: String?
+    public var activityRunStartedAt: String?
+    public var pendingRuntimeRequest: PendingRuntimeRequest?
+    public var pendingBackgroundTasks: [BackgroundTask]?
+    public var latestRunBackgroundWake: Bool?
+    public var lastVisitedAt: String?
+    public var pullRequests: [PullRequest]?
+    public var deletedAt: String?
     public var createdAt: String?
     public var updatedAt: String
     public var archivedAt: String?
     public var settledAt: String?
-    public var session: Session?
-    public var latestUserMessageAt: String?
-    public var hasPendingApprovals: Bool
-    public var hasPendingUserInput: Bool
-    public var hasActionableProposedPlan: Bool?
+
+    public var hasPendingApprovals: Bool { pendingRuntimeRequest?.isApproval == true }
+    public var hasPendingUserInput: Bool {
+        pendingRuntimeRequest?.kind == "user_input"
+            || pendingBackgroundTasks?.contains { $0.needsUserAction == true } == true
+    }
+
+    public var visitedAfterCompletion: Bool {
+        guard let lastVisitedAt, let latestRunCompletedAt else { return false }
+        return lastVisitedAt >= latestRunCompletedAt
+    }
 
     public init(
         id: String,
         projectId: String,
         title: String,
         modelSelection: ModelSelection,
-        runtimeMode: String? = nil,
-        interactionMode: String? = nil,
         branch: String? = nil,
         worktreePath: String? = nil,
-        latestTurn: LatestTurn? = nil,
-        createdAt: String? = nil,
+        status: String,
+        latestRunId: String? = nil,
+        latestRunStartedAt: String? = nil,
+        latestRunCompletedAt: String? = nil,
         updatedAt: String,
-        archivedAt: String? = nil,
         settledAt: String? = nil,
-        session: Session? = nil,
-        latestUserMessageAt: String? = nil,
-        hasPendingApprovals: Bool = false,
-        hasPendingUserInput: Bool = false,
-        hasActionableProposedPlan: Bool? = nil
+        pendingRuntimeRequest: PendingRuntimeRequest? = nil
     ) {
         self.id = id
         self.projectId = projectId
         self.title = title
         self.modelSelection = modelSelection
-        self.runtimeMode = runtimeMode
-        self.interactionMode = interactionMode
         self.branch = branch
         self.worktreePath = worktreePath
-        self.latestTurn = latestTurn
-        self.createdAt = createdAt
+        self.status = status
+        self.latestRunId = latestRunId
+        self.latestRunStartedAt = latestRunStartedAt
+        self.latestRunCompletedAt = latestRunCompletedAt
         self.updatedAt = updatedAt
-        self.archivedAt = archivedAt
         self.settledAt = settledAt
-        self.session = session
-        self.latestUserMessageAt = latestUserMessageAt
-        self.hasPendingApprovals = hasPendingApprovals
-        self.hasPendingUserInput = hasPendingUserInput
-        self.hasActionableProposedPlan = hasActionableProposedPlan
+        self.pendingRuntimeRequest = pendingRuntimeRequest
     }
 }
 
-// MARK: - Thread detail
-
-public struct ThreadDetailSnapshot: Codable, Sendable, Equatable {
-    public var snapshotSequence: Int
-    public var thread: ThreadDetail
-
-    public init(snapshotSequence: Int, thread: ThreadDetail) {
-        self.snapshotSequence = snapshotSequence
-        self.thread = thread
-    }
+public struct ThreadDetailSnapshot: Decodable, Sendable, Equatable {
+    public let snapshotSequence: Int
+    public let projection: ThreadProjection
 }
 
-public struct ThreadDetail: Codable, Sendable, Equatable, Identifiable {
-    public var id: String
-    public var projectId: String
-    public var title: String
-    public var modelSelection: ModelSelection
-    public var runtimeMode: String?
-    public var interactionMode: String?
-    public var branch: String?
-    public var worktreePath: String?
-    public var latestTurn: LatestTurn?
-    public var createdAt: String?
-    public var updatedAt: String
-    public var messages: [ThreadMessage]
-    public var activities: [ThreadActivity]
-    public var session: Session?
-
-    public init(
-        id: String,
-        projectId: String,
-        title: String,
-        modelSelection: ModelSelection,
-        runtimeMode: String? = nil,
-        interactionMode: String? = nil,
-        branch: String? = nil,
-        worktreePath: String? = nil,
-        latestTurn: LatestTurn? = nil,
-        createdAt: String? = nil,
-        updatedAt: String,
-        messages: [ThreadMessage] = [],
-        activities: [ThreadActivity] = [],
-        session: Session? = nil
-    ) {
-        self.id = id
-        self.projectId = projectId
-        self.title = title
-        self.modelSelection = modelSelection
-        self.runtimeMode = runtimeMode
-        self.interactionMode = interactionMode
-        self.branch = branch
-        self.worktreePath = worktreePath
-        self.latestTurn = latestTurn
-        self.createdAt = createdAt
-        self.updatedAt = updatedAt
-        self.messages = messages
-        self.activities = activities
-        self.session = session
+public struct ThreadProjection: Decodable, Sendable, Equatable {
+    public struct Thread: Decodable, Sendable, Equatable {
+        public let id: String
+        public let projectId: String
+        public let worktreePath: String?
     }
+
+    struct Request: Decodable, Sendable, Equatable {
+        struct Capability: Decodable, Sendable, Equatable {
+            let type: String
+        }
+        let id: String
+        let status: String
+        let createdAt: String
+        let responseCapability: Capability
+    }
+
+    struct ProviderTurn: Decodable, Sendable, Equatable {
+        struct Usage: Decodable, Sendable, Equatable {
+            let usedTokens: Double
+            let maxTokens: Double?
+            let updatedAt: String
+        }
+        let tokenUsage: Usage?
+    }
+
+    public let thread: Thread
+    let runtimeRequests: [Request]
+    let turnItems: [TurnItem]
+    let providerTurns: [ProviderTurn]
 }
 
-public struct ThreadMessage: Codable, Sendable, Equatable, Identifiable {
-    public var id: String
-    public var role: String
-    public var text: String
-    public var turnId: String?
-    public var streaming: Bool?
-    public var createdAt: String?
-    public var updatedAt: String?
-
-    public init(
-        id: String,
-        role: String,
-        text: String,
-        turnId: String? = nil,
-        streaming: Bool? = nil,
-        createdAt: String? = nil,
-        updatedAt: String? = nil
-    ) {
-        self.id = id
-        self.role = role
-        self.text = text
-        self.turnId = turnId
-        self.streaming = streaming
-        self.createdAt = createdAt
-        self.updatedAt = updatedAt
+struct TurnItem: Decodable, Sendable, Equatable {
+    struct Change: Decodable, Sendable, Equatable {
+        let path: String
     }
-}
-
-public struct ThreadActivity: Codable, Sendable, Equatable, Identifiable {
-    public var id: String
-    public var tone: String?
-    public var kind: String
-    public var summary: String
-    public var payload: JSONValue?
-    public var turnId: String?
-    public var sequence: Int?
-    public var createdAt: String
-
-    public init(
-        id: String,
-        tone: String? = nil,
-        kind: String,
-        summary: String,
-        payload: JSONValue? = nil,
-        turnId: String? = nil,
-        sequence: Int? = nil,
-        createdAt: String
-    ) {
-        self.id = id
-        self.tone = tone
-        self.kind = kind
-        self.summary = summary
-        self.payload = payload
-        self.turnId = turnId
-        self.sequence = sequence
-        self.createdAt = createdAt
+    struct Step: Decodable, Sendable, Equatable {
+        let text: String
+        let status: String
     }
+    let id: String
+    let type: String
+    let status: String
+    let ordinal: Int
+    let title: String?
+    let startedAt: String?
+    let updatedAt: String
+    let requestId: String?
+    let requestKind: String?
+    let prompt: String?
+    let reason: String?
+    let questions: [UserInputQuestion]?
+    let options: [ApprovalOption]?
+    let steps: [Step]?
+    let explanation: String?
+    let input: JSONValue?
+    let fileName: String?
+    let changes: [Change]?
+    let pattern: String?
+    let patterns: [String]?
+    let toolName: String?
 }
 
 // MARK: - Environment descriptor
 
 public struct EnvironmentDescriptor: Codable, Sendable, Equatable {
-    public var environmentId: String?
+    public var environmentId: String
     public var label: String?
     public var platform: EnvironmentPlatform?
     public var serverVersion: String?
-    public var auth: AuthDescriptor?
-
-    public init(
-        environmentId: String? = nil,
-        label: String? = nil,
-        platform: EnvironmentPlatform? = nil,
-        serverVersion: String? = nil,
-        auth: AuthDescriptor? = nil
-    ) {
-        self.environmentId = environmentId
-        self.label = label
-        self.platform = platform
-        self.serverVersion = serverVersion
-        self.auth = auth
-    }
+    public var orchestrationProtocolVersion: Int?
 }
 
 public struct EnvironmentPlatform: Codable, Sendable, Equatable {
@@ -344,102 +249,50 @@ extension String {
     public var nilIfEmpty: String? { isEmpty ? nil : self }
 }
 
-public struct AuthDescriptor: Codable, Sendable, Equatable {
-    public var policy: String?
-    public var bootstrapMethods: [String]?
-    public var sessionMethods: [String]?
-    public var sessionCookieName: String?
-
-    public init(
-        policy: String? = nil,
-        bootstrapMethods: [String]? = nil,
-        sessionMethods: [String]? = nil,
-        sessionCookieName: String? = nil
-    ) {
-        self.policy = policy
-        self.bootstrapMethods = bootstrapMethods
-        self.sessionMethods = sessionMethods
-        self.sessionCookieName = sessionCookieName
-    }
-}
-
 // MARK: - Dispatch
 
 public enum ApprovalDecision: String, Codable, Sendable {
     case accept
     case acceptForSession
+    case acceptAlways
     case decline
     case cancel
 }
 
 public enum DispatchCommand: Encodable, Sendable {
-    case approvalRespond(
-        commandId: String,
-        threadId: String,
-        requestId: String,
-        decision: ApprovalDecision,
-        createdAt: String
-    )
-    case userInputRespond(
-        commandId: String,
-        threadId: String,
-        requestId: String,
-        answers: [String: JSONValue],
-        createdAt: String
-    )
-    case turnInterrupt(
-        commandId: String,
-        threadId: String,
-        turnId: String?,
-        createdAt: String
-    )
+    case approvalRespond(commandId: String, threadId: String, requestId: String, decision: ApprovalDecision)
+    case userInputRespond(commandId: String, threadId: String, requestId: String, answers: [String: JSONValue])
+    case interrupt(commandId: String, threadId: String, runId: String)
 
     private enum CodingKeys: String, CodingKey {
-        case type
-        case commandId
-        case threadId
-        case requestId
-        case decision
-        case answers
-        case turnId
-        case createdAt
+        case type, commandId, threadId, requestId, decision, answers, runId
     }
 
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
+        let commandId: String
+        let threadId: String
         switch self {
-        case let .approvalRespond(commandId, threadId, requestId, decision, createdAt):
-            try container.encode("thread.approval.respond", forKey: .type)
-            try container.encode(commandId, forKey: .commandId)
-            try container.encode(threadId, forKey: .threadId)
-            try container.encode(requestId, forKey: .requestId)
+        case let .approvalRespond(id, thread, request, decision):
+            (commandId, threadId) = (id, thread)
+            try container.encode("runtime-request.respond", forKey: .type)
+            try container.encode(request, forKey: .requestId)
             try container.encode(decision, forKey: .decision)
-            try container.encode(createdAt, forKey: .createdAt)
-        case let .userInputRespond(commandId, threadId, requestId, answers, createdAt):
-            try container.encode("thread.user-input.respond", forKey: .type)
-            try container.encode(commandId, forKey: .commandId)
-            try container.encode(threadId, forKey: .threadId)
-            try container.encode(requestId, forKey: .requestId)
+        case let .userInputRespond(id, thread, request, answers):
+            (commandId, threadId) = (id, thread)
+            try container.encode("runtime-request.respond", forKey: .type)
+            try container.encode(request, forKey: .requestId)
             try container.encode(answers, forKey: .answers)
-            try container.encode(createdAt, forKey: .createdAt)
-        case let .turnInterrupt(commandId, threadId, turnId, createdAt):
-            try container.encode("thread.turn.interrupt", forKey: .type)
-            try container.encode(commandId, forKey: .commandId)
-            try container.encode(threadId, forKey: .threadId)
-            try container.encodeIfPresent(turnId, forKey: .turnId)
-            try container.encode(createdAt, forKey: .createdAt)
+        case let .interrupt(id, thread, run):
+            (commandId, threadId) = (id, thread)
+            try container.encode("run.interrupt", forKey: .type)
+            try container.encode(run, forKey: .runId)
         }
+        try container.encode(commandId, forKey: .commandId)
+        try container.encode(threadId, forKey: .threadId)
     }
 }
 
-public struct DispatchResult: Codable, Sendable, Equatable {
-    public var sequence: Int?
-    public var accepted: Bool?
-    public var ok: Bool?
-
-    public init(sequence: Int? = nil, accepted: Bool? = nil, ok: Bool? = nil) {
-        self.sequence = sequence
-        self.accepted = accepted
-        self.ok = ok
-    }
+public struct DispatchResult: Decodable, Sendable, Equatable {
+    public let sequence: Int
 }

@@ -161,13 +161,6 @@ final class DemoAgent {
     // MARK: - Fake world
 
     private func install(phase: DemoPhase) {
-        let turn = LatestTurn(
-            turnId: "demo-turn",
-            state: phase == .completed ? "completed" : "running",
-            requestedAt: startedAt.formatted(.iso8601),
-            startedAt: startedAt.formatted(.iso8601),
-            completedAt: phase == .completed ? ISO8601Parsing.nowString() : nil
-        )
         let thread = ThreadShell(
             id: Self.threadId,
             projectId: Self.projectId,
@@ -175,10 +168,12 @@ final class DemoAgent {
             modelSelection: ModelSelection(instanceId: "codex", model: "gpt-5.6-sol"),
             branch: "t3notch/welcome",
             worktreePath: "/Users/you/Projects/t3notch",
-            latestTurn: turn,
+            status: phase == .completed ? "completed" : "running",
+            latestRunId: "demo-turn",
+            latestRunStartedAt: startedAt.formatted(.iso8601),
+            latestRunCompletedAt: phase == .completed ? ISO8601Parsing.nowString() : nil,
             updatedAt: ISO8601Parsing.nowString(),
-            hasPendingApprovals: false,
-            hasPendingUserInput: phase == .asking
+            pendingRuntimeRequest: phase == .asking ? PendingRuntimeRequest(id: "demo", kind: "user_input") : nil
         )
         var projects = [ProjectShell(id: Self.projectId, title: "T3Notch")]
         var threads = [thread]
@@ -236,10 +231,10 @@ final class DemoAgent {
                     ),
                     branch: "t3notch/settings-trim",
                     worktreePath: "/Users/you/Projects/t3notch",
-                    latestTurn: turn(startedMinutesAgo: 7),
-                    updatedAt: now,
-                    hasPendingApprovals: false,
-                    hasPendingUserInput: false
+                    status: "running",
+                    latestRunId: "demo-turn-7",
+                    latestRunStartedAt: Date().addingTimeInterval(-420).formatted(.iso8601),
+                    updatedAt: now
                 ),
                 plan: plan(
                     ["Measure the cards", "Cut the padding", "Re-render the docs"],
@@ -282,12 +277,11 @@ final class DemoAgent {
                     ),
                     branch: "opennow/reconnect",
                     worktreePath: "/Users/you/Projects/opennow",
-                    latestTurn: turn(startedMinutesAgo: 21),
+                    status: "running",
+                    latestRunId: "demo-turn-21",
+                    latestRunStartedAt: Date().addingTimeInterval(-1260).formatted(.iso8601),
                     updatedAt: now,
-                    hasPendingApprovals: false,
-                    // The orange card is the point of this one: an agent in
-                    // another project can want you while you read about this one.
-                    hasPendingUserInput: true
+                    pendingRuntimeRequest: PendingRuntimeRequest(id: "demo-3", kind: "user_input")
                 ),
                 plan: plan(
                     ["Reproduce the drop", "Instrument the socket", "Pick a backoff"],
@@ -327,17 +321,6 @@ final class DemoAgent {
                 )
             ),
         ]
-    }
-
-    private static func turn(startedMinutesAgo minutes: Int) -> LatestTurn {
-        let started = Date().addingTimeInterval(-Double(minutes) * 60)
-        return LatestTurn(
-            turnId: "demo-turn-\(minutes)",
-            state: "running",
-            requestedAt: started.formatted(.iso8601),
-            startedAt: started.formatted(.iso8601),
-            completedAt: nil
-        )
     }
 
     private static func plan(_ steps: [String], completed: Int) -> ActivePlanState {

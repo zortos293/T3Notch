@@ -22,7 +22,10 @@ public actor MergeWatcher {
         public let branch: String
         public let repositoryRoot: String
 
-        public init(threadId: String, branch: String, repositoryRoot: String) {
+        public let merge: MergedPullRequest?
+
+        public init(threadId: String, branch: String, repositoryRoot: String, merge: MergedPullRequest? = nil) {
+            self.merge = merge
             self.threadId = threadId
             self.branch = branch
             self.repositoryRoot = repositoryRoot
@@ -155,6 +158,9 @@ public actor MergeWatcher {
     private func landedBase(for key: String) async -> String? {
         guard let watch = watched[key] else { return nil }
         let target = watch.target
+        if let merge = target.merge, merge.mergedAt > startedAt {
+            return merge.baseBranch
+        }
 
         switch await inspect(target) {
         case let .containedBy(base):

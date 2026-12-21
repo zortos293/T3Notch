@@ -7,6 +7,7 @@ public enum RemotePairingError: Error, LocalizedError, Sendable {
     case insecureHTTPNeedsConfirmation
     case environmentUnavailable
     case environmentIdentityMissing
+    case incompatibleProtocol
     case environmentMismatch
     case tokenRejected
     case unexpectedTokenType
@@ -22,6 +23,7 @@ public enum RemotePairingError: Error, LocalizedError, Sendable {
             "This machine uses unencrypted HTTP. Confirm the insecure connection to continue."
         case .environmentUnavailable: "The remote T3 Code environment could not be reached."
         case .environmentIdentityMissing: "The remote environment did not report a stable identity."
+        case .incompatibleProtocol: "This machine must run T3 Code with orchestration protocol 2."
         case .environmentMismatch: "The remote endpoint changed to a different environment."
         case .tokenRejected: "The pairing credential was rejected or expired."
         case .unexpectedTokenType: "The environment did not issue a DPoP-bound session."
@@ -36,7 +38,17 @@ public struct RemotePairingTarget: Sendable, Equatable {
     public let credential: String
 
     public init(pairingURL raw: String) throws {
-        guard let url = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+        guard var url = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            throw RemotePairingError.invalidPairingURL
+        }
+        if let scheme = url.scheme, scheme.range(of: #"^t3code(-[a-z]+)?$"#, options: .regularExpression) != nil {
+            guard url.host == "pair",
+                  let inner = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
+                    .first(where: { $0.name == "pairingUrl" })?.value,
+                  let pairing = URL(string: inner) else { throw RemotePairingError.invalidPairingURL }
+            url = pairing
+        }
+        guard
               ["http", "https", "ws", "wss"].contains(url.scheme?.lowercased() ?? "")
         else {
             throw RemotePairingError.invalidPairingURL
@@ -140,7 +152,6 @@ public actor RemotePairingClient {
     public func pair(
         target: RemotePairingTarget,
         allowsInsecureHTTP: Bool = false,
-        source: EnvironmentSource = .direct,
         expectedEnvironmentID: EnvironmentID? = nil
     ) async throws -> RemotePairingResult {
         if target.endpoint.httpBaseURL.scheme == "http",
@@ -150,64 +161,14 @@ public actor RemotePairingClient {
             throw RemotePairingError.insecureHTTPNeedsConfirmation
         }
 
-        let descriptor = try await fetchDescriptor(endpoint: target.endpoint)
-        guard let rawEnvironmentID = descriptor.environmentId?.trimmingCharacters(
-            in: .whitespacesAndNewlines
-        ), !rawEnvironmentID.isEmpty
-        else {
-            throw RemotePairingError.environmentIdentityMissing
-        }
+        let descriptor = try await ServerDiscovery.descriptor(at: target.endpoint, session: session)
+        let rawEnvironmentID = descriptor.environmentId
         let environmentID = EnvironmentID(rawEnvironmentID)
         if let expectedEnvironmentID, expectedEnvironmentID != environmentID {
             throw RemotePairingError.environmentMismatch
         }
 
-        let tokenURL = target.endpoint.baseURL.appendingPathComponent("oauth/token")
-        let proof = try await signer.createProof(method: "POST", url: tokenURL)
-        var request = URLRequest(url: tokenURL)
-        request.httpMethod = "POST"
-        request.timeoutInterval = 10
-        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue(proof, forHTTPHeaderField: "DPoP")
-        request.httpBody = Self.formEncoded([
-            ("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"),
-            ("subject_token", target.credential),
-            (
-                "subject_token_type",
-                "urn:t3:params:oauth:token-type:environment-bootstrap"
-            ),
-            (
-                "requested_token_type",
-                "urn:ietf:params:oauth:token-type:access_token"
-            ),
-            ("scope", Self.scopes.joined(separator: " ")),
-            ("client_label", "T3Notch"),
-            ("client_device_type", "desktop"),
-            ("client_os", "macOS"),
-        ])
-
-        requestObserver?(request)
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw RemotePairingError.malformedResponse
-        }
-        guard (200..<300).contains(http.statusCode) else {
-            throw RemotePairingError.tokenRejected
-        }
-        let token: TokenResponse
-        do {
-            token = try JSONDecoder().decode(TokenResponse.self, from: data)
-        } catch {
-            throw RemotePairingError.malformedResponse
-        }
-        guard token.tokenType == "DPoP" else {
-            throw RemotePairingError.unexpectedTokenType
-        }
-        guard Set(token.scope.split(separator: " ").map(String.init)) == Set(Self.scopes) else {
-            throw RemotePairingError.unexpectedScopes
-        }
-
+        let token = try await exchange(endpoint: target.endpoint, credential: target.credential, renewing: false)
         let authorizer = DPoPHTTPAuthorizer(accessToken: token.accessToken, signer: signer)
         let client = T3HTTPClient(
             endpoint: target.endpoint,
@@ -224,43 +185,130 @@ public actor RemotePairingClient {
             label: descriptor.label?.trimmingCharacters(in: .whitespacesAndNewlines)
                 .nilIfEmpty ?? rawEnvironmentID,
             directEndpoint: target.endpoint,
-            source: source,
+            source: .direct,
             enabled: true,
             allowsInsecureHTTP: allowsInsecureHTTP
         )
         return RemotePairingResult(
             profile: profile,
             descriptor: descriptor,
-            credential: RemoteAccessCredential(
-                accessToken: token.accessToken,
-                expiresAt: Date().addingTimeInterval(token.expiresIn),
-                source: source
-            )
+            credential: token
         )
     }
 
-    private func fetchDescriptor(endpoint: ServerEndpoint) async throws -> EnvironmentDescriptor {
-        let url = endpoint.baseURL
-            .appendingPathComponent(".well-known/t3/environment")
-        var request = URLRequest(url: url)
+    func exchange(endpoint: ServerEndpoint, credential: String, renewing: Bool) async throws -> RemoteAccessCredential {
+        let tokenURL = endpoint.baseURL.appendingPathComponent("oauth/token")
+        let proof = try await signer.createProof(method: "POST", url: tokenURL)
+        var request = URLRequest(url: tokenURL)
+        request.httpMethod = "POST"
         request.timeoutInterval = 10
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        do {
-            let (data, response) = try await session.data(for: request)
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode)
-            else {
+        request.setValue(proof, forHTTPHeaderField: "DPoP")
+        var fields = [
+            ("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"),
+            ("subject_token", credential),
+            (
+                "subject_token_type",
+                renewing ? "urn:ietf:params:oauth:token-type:access_token" : "urn:t3:params:oauth:token-type:environment-bootstrap"
+            ),
+            (
+                "requested_token_type",
+                "urn:ietf:params:oauth:token-type:access_token"
+            ),
+        ]
+        if !renewing {
+            fields += [
+                ("scope", Self.scopes.joined(separator: " ")),
+                ("client_label", "T3Notch"),
+                ("client_device_type", "desktop"),
+                ("client_os", "macOS"),
+            ]
+        }
+        request.httpBody = FormURLEncoding.data(fields)
+
+        requestObserver?(request)
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw RemotePairingError.malformedResponse
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            if http.statusCode == 429 || http.statusCode >= 500 {
                 throw RemotePairingError.environmentUnavailable
             }
-            return try JSONDecoder().decode(EnvironmentDescriptor.self, from: data)
-        } catch let error as RemotePairingError {
-            throw error
-        } catch {
-            throw RemotePairingError.environmentUnavailable
+            throw RemotePairingError.tokenRejected
         }
+        let token: TokenResponse
+        do {
+            token = try JSONDecoder().decode(TokenResponse.self, from: data)
+        } catch {
+            throw RemotePairingError.malformedResponse
+        }
+        guard token.tokenType == "DPoP" else {
+            throw RemotePairingError.unexpectedTokenType
+        }
+        guard Set(token.scope.split(separator: " ").map(String.init)) == Set(Self.scopes) else {
+            throw RemotePairingError.unexpectedScopes
+        }
+
+        return RemoteAccessCredential(
+            accessToken: token.accessToken,
+            expiresAt: Date().addingTimeInterval(token.expiresIn),
+            source: .direct
+        )
     }
 
-    private static func formEncoded(_ fields: [(String, String)]) -> Data {
-        FormURLEncoding.data(fields)
+}
+
+public actor PairedHTTPAuthorizer: HTTPAuthorizer {
+    private let profile: EnvironmentProfile
+    private let signer: DPoPSigner
+    private let vault: any RemoteCredentialStoring
+    private let pairing: RemotePairingClient
+    private var credential: RemoteAccessCredential
+    private var renewal: Task<RemoteAccessCredential, Error>?
+
+    public init(
+        profile: EnvironmentProfile,
+        credential: RemoteAccessCredential,
+        signer: DPoPSigner,
+        vault: any RemoteCredentialStoring,
+        session: URLSession = .shared
+    ) {
+        self.profile = profile
+        self.credential = credential
+        self.signer = signer
+        self.vault = vault
+        self.pairing = RemotePairingClient(session: session, signer: signer)
+    }
+
+    public func authorize(_ request: URLRequest) async throws -> URLRequest {
+        guard let endpoint = profile.directEndpoint, let url = request.url,
+              try ServerEndpoint(httpBaseURL: url) == endpoint else { throw T3HTTPError.invalidURL }
+        if credential.needsRefresh {
+            if let renewal {
+                credential = try await renewal.value
+            } else {
+                let task = Task { [credential, vault, profile, pairing] in
+                    let next = try await pairing.exchange(
+                        endpoint: endpoint, credential: credential.accessToken, renewing: true
+                    )
+                    try vault.update { document in
+                        let id = profile.environmentID.rawValue
+                        guard document.environmentCredentials[id] == credential else {
+                            throw RemotePairingError.tokenRejected
+                        }
+                        document.environmentCredentials[id] = next
+                    }
+                    return next
+                }
+                renewal = task
+                defer { renewal = nil }
+                credential = try await task.value
+            }
+        }
+        return try await DPoPHTTPAuthorizer(accessToken: credential.accessToken, signer: signer)
+            .authorize(request)
     }
 }
 

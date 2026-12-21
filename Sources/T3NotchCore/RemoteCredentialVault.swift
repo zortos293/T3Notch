@@ -18,25 +18,9 @@ public struct RemoteAccessCredential: Codable, Sendable, Equatable {
     }
 }
 
-public struct ImportedT3ConnectCredential: Codable, Sendable, Equatable {
-    public var clerkClientJWT: String
-    public var ciphertextFingerprint: String
-
-    public init(clerkClientJWT: String, ciphertextFingerprint: String) {
-        self.clerkClientJWT = clerkClientJWT
-        self.ciphertextFingerprint = ciphertextFingerprint
-    }
-}
-
 public struct RemoteCredentialDocument: Codable, Sendable, Equatable {
     public var version = 1
-    /// Direct-pairing grants are intentionally kept separate from relay-minted
-    /// grants. A logical environment may have both access paths, and falling
-    /// back to Connect must never destroy the credential needed to switch back.
     public var environmentCredentials: [String: RemoteAccessCredential] = [:]
-    public var connectEnvironmentCredentials: [String: RemoteAccessCredential] = [:]
-    public var relayAccessTokens: [String: RemoteAccessCredential] = [:]
-    public var importedT3Connect: ImportedT3ConnectCredential?
     public var dpopPrivateKey: Data?
 
     public init() {}
@@ -44,9 +28,6 @@ public struct RemoteCredentialDocument: Codable, Sendable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case version
         case environmentCredentials
-        case connectEnvironmentCredentials
-        case relayAccessTokens
-        case importedT3Connect
         case dpopPrivateKey
     }
 
@@ -57,18 +38,6 @@ public struct RemoteCredentialDocument: Codable, Sendable, Equatable {
             [String: RemoteAccessCredential].self,
             forKey: .environmentCredentials
         ) ?? [:]
-        connectEnvironmentCredentials = try container.decodeIfPresent(
-            [String: RemoteAccessCredential].self,
-            forKey: .connectEnvironmentCredentials
-        ) ?? [:]
-        relayAccessTokens = try container.decodeIfPresent(
-            [String: RemoteAccessCredential].self,
-            forKey: .relayAccessTokens
-        ) ?? [:]
-        importedT3Connect = try container.decodeIfPresent(
-            ImportedT3ConnectCredential.self,
-            forKey: .importedT3Connect
-        )
         dpopPrivateKey = try container.decodeIfPresent(Data.self, forKey: .dpopPrivateKey)
     }
 }
@@ -92,7 +61,6 @@ public protocol RemoteCredentialStoring: Sendable {
     func update(
         _ transform: (inout RemoteCredentialDocument) throws -> Void
     ) throws
-    func forgetT3Connect() throws
 }
 
 public final class RemoteCredentialVault: RemoteCredentialStoring, @unchecked Sendable {
@@ -161,15 +129,6 @@ public final class RemoteCredentialVault: RemoteCredentialStoring, @unchecked Se
     public func removeEnvironment(_ environmentID: EnvironmentID) throws {
         try update { document in
             document.environmentCredentials.removeValue(forKey: environmentID.rawValue)
-            document.connectEnvironmentCredentials.removeValue(forKey: environmentID.rawValue)
-        }
-    }
-
-    public func forgetT3Connect() throws {
-        try update { document in
-            document.importedT3Connect = nil
-            document.relayAccessTokens = [:]
-            document.connectEnvironmentCredentials = [:]
         }
     }
 

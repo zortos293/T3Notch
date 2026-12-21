@@ -30,7 +30,7 @@ T3Notch se sitúa donde ya está el notch de tu Mac y responde a la pregunta que
 - **La lista de tareas** del plan del agente, con una animación de marca de verificación cuando los pasos se completan.
 - **Aprobaciones y preguntas respondidas en su lugar**, una diapositiva a la vez.
 - **Una tarjeta por agente** cuando varios están funcionando, agrupados por máquina y proyecto.
-- **Máquinas locales y remotas juntas**, con emparejamiento directo LAN/Tailscale/HTTPS y una importación opcional de compatibilidad con T3 Connect.
+- **Máquinas locales y remotas juntas**, con emparejamiento directo por LAN, Tailscale o HTTPS.
 - **Los agentes finalizados permanecen fijados** hasta que realmente los has revisado.
 - **Los hitos tienen un momento**: un banner cuando un plan se completa, confeti cuando una rama se mergea.
 - **Un panel de control** para la atención, las animaciones, el número de filas y en qué pantalla se encuentra.
@@ -70,7 +70,7 @@ Nada en el tour toca a tus agentes reales: el sondeo se suspende mientras la ven
 
 ## Instalación
 
-Requiere macOS 26+, Xcode 26.6+ y una ejecución de T3 Code con su servidor local en `127.0.0.1:3773`.
+Requiere macOS 26+, Xcode 26.6+ y un servidor T3 Code con el protocolo de orquestación 2. Probado con [T3 Code v0.1.17](https://github.com/pingdotgg/t3code/releases/tag/v0.1.17). T3Notch usa el puerto activo de `$T3CODE_HOME/userdata/server-runtime.json` (por defecto, `~/.t3`) o `127.0.0.1:3773` si no hay registro activo.
 
 ```bash
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
@@ -80,7 +80,7 @@ open dist/T3Notch.app
 
 `xcode-select` puede apuntar a las Herramientas de Command Line, que no pueden construir un bundle de aplicación SwiftUI: fija `DEVELOPER_DIR` como se indica arriba.
 
-Para un token, T3Notch lo intenta en el Keychain, luego `t3 auth session issue --token-only`, luego `npx -y t3@latest auth session issue --token-only`. Si los tres fallan, puedes pegar un token de portador en el panel. Los tokens viven en el Keychain bajo `gg.t3tools.t3notch`, y un token guardado se descarta si la versión que lo escribió no es la versión que lo lee: de lo contrario, cada actualización abriría el prompt de contraseña del Keychain, lo que cuesta más que generar un token nuevo.
+T3Notch usa la sesión local guardada en el llavero o pide a la CLI instalada de T3 Code una sesión con `orchestration:read` y `orchestration:operate`. No descarga paquetes ni ejecuta un shell de inicio. Si falla, pulsa **Copiar comando**, ejecútalo en el terminal y pega el resultado en el panel. Cuando cambia la firma de la aplicación, T3Notch descarta el token local y pide otro.
 
 Ese comportamiento de cambio de firma se aplica solo al token local auto-renovable. Las credenciales remotas usan un vault de Keychain separado y versionado y sobreviven a actualizaciones de la app. T3Notch te pide que desbloquees ese vault si macOS requiere acceso de nuevo; nunca elimina una sesión remota solo porque la app cambió de firma.
 
@@ -97,7 +97,7 @@ No inicia agentes, gestiona proyectos, inspecciona worktrees remotos o expone ar
 
 ### Emparejamiento directo
 
-En la máquina que ejecuta T3 Code, abre **Ajustes → Conexiones**, habilita el acceso de red y crea un enlace de emparejamiento. Para un Mac mini sin pantalla, `npx t3 serve` imprime el mismo enlace. En el Mac que ejecuta T3Notch:
+En el servidor, abre **Ajustes → Compartir y acceso → Acceso de red** y crea un enlace de emparejamiento. En un equipo sin pantalla, inicia `t3 serve --lan` y ejecuta `t3 pair` en otro terminal. En el Mac que ejecuta T3Notch:
 
 1. Abre **T3Notch → Ajustes → Máquinas**.
 2. Elige **Añadir…** y pega el enlace completo de emparejamiento.
@@ -106,35 +106,17 @@ En la máquina que ejecuta T3 Code, abre **Ajustes → Conexiones**, habilita el
 HTTPS o una Tailnet privada es recomendado. HTTP plano es aceptado para loopback; un endpoint HTTP no-loopback requiere un reconocimiento separado y persistente.
 T3Notch lee el descriptor del entorno antes de consumir el código de una sola vez, lo intercambia por una sesión vinculada a DPoP con solo `orchestration:read orchestration:operate`, verifica esa sesión y olvida inmediatamente el código de emparejamiento. Tokens y fragmentos de URL nunca están incluidos en un enlace de hilo abierto.
 
-Consulta la guía de Acceso Remoto de T3 Code: [Remote Access guide](https://github.com/pingdotgg/t3code/blob/main/docs/user/remote-access.md) para configuración LAN, Tailscale y HTTPS.
+Consulta la guía de Acceso Remoto de T3 Code: [Remote Access guide](https://github.com/pingdotgg/t3code/blob/v0.1.17/docs/user/remote-access.md) para configuración LAN, Tailscale y HTTPS.
 
-### Importación de compatibilidad con T3 Connect
+### Migración desde T3 Connect
 
-Las versiones de lanzamiento integran la misma configuración pública de Clerk y relay que T3 Code. **Importar T3 Connect…** está habilitado cuando T3 Code tiene una sesión firmada segura y reconocida en `~/.t3/userdata/clerk-tokens.json`. La detección verifica propiedad, permisos, tipo de archivo y esquema sin descifrar nada ni tocar el Keychain. Un archivo inseguro produce una fila de Máquinas explicativa con un comando copiable para arreglar permisos; T3Notch no modifica el archivo de T3 Code en sí.
-Antes de copiar ese comando o importar una sesión, T3Notch requiere confirmación de que el Mac es privado y confiable. No uses esta importación de compatibilidad en un Mac público, compartido, prestado u otro no confiable: `chmod 600` limita el acceso a la cuenta actual de macOS, pero no puede hacer que una cuenta compartida sea segura.
-
-La importación es explícita. macOS puede pedir una vez por acceso a la clave de Almacenamiento Seguro Electrón de T3 Code; T3Notch copia la credencial activa del cliente Clerk en su propio Keychain y nunca modifica el archivo, ítem del Keychain, cuenta o entornos vinculados de T3 Code. Se apoya el almacenamiento de T3 Code en producción/nightly; el almacenamiento del canal dev está intencionalmente no soportado.
-
-T3 Connect es un adaptador de compatibilidad sobre los contratos actuales de Clerk, relay y Electron de upstream. Si T3 Code rota su sesión cifrada, Ajustes reporta que una nueva sesión está disponible y la reimportación sigue siendo un clic. Si T3 Code cierra sesión o Clerk rechaza la copia, T3Notch purga solo su copia importada y te pide que importes de nuevo. El monitoreo directo y local continúa independientemente.
-
-Las construcciones de origen usan los valores públicos de producción por defecto y pueden sobrescribir los tres juntos para otro despliegue:
-
-```bash
-export T3CODE_CLERK_PUBLISHABLE_KEY=...
-export T3CODE_CLERK_JWT_TEMPLATE=t3-relay
-export T3CODE_RELAY_URL=https://relay.example.com
-./Scripts/bundle.sh release
-```
-
-No se acepta ni se incrusta ninguna clave secreta de Clerk. Consulta la guía de configuración de T3 Connect de T3 Code: [Connect configuration guide](https://github.com/pingdotgg/t3code/blob/main/docs/cloud/t3-connect-clerk.md).
+Las máquinas emparejadas directamente conservan su sesión. Si añadiste una máquina solo mediante T3 Connect, actívala en **Máquinas** y vuelve a emparejarla con un enlace nuevo (HTTP, HTTPS o `t3code://pair`). T3Notch ya no lee el almacenamiento de Electron ni usa el relay. El inicio de sesión de la CLI permite listar máquinas, pero no autoriza el [intercambio del relay](https://github.com/pingdotgg/t3code/blob/v0.1.17/infra/relay/src/http/Api.ts#L1292-L1299).
 
 ### Comportamiento de conexión
 
 Cada máquina habilitada permanece conectada concurrentemente. El descubrimiento local es independiente y permanece usable a través de fallos remotos. Los shells activos hacen sondeo cada 800 ms; los shells locales y remotos inactivos hacen back-off a 3 y 5 segundos respectivamente. Los fallos usan retardo exponencial con jitter desde 500 ms a 30 segundos, con reintento inmediato en despertar, restauración de red y reconexión manual.
 
-Cuando el acceso directo y el acceso T3 Connect reportan el mismo ID de entorno estable, aparecen como una máquina lógica. T3Notch prefiere loopback, luego un endpoint directo guardado, cae en Connect después de fallos directos repetidos o expiración de credenciales, sonda directo cada 60 segundos y cambia de vuelta después de dos sondas exitosas.
-
-Los perfiles remotos en `UserDefaults` contienen solo etiquetas, URLs de endpoints, estado de habilitación y el reconocimiento de HTTP inseguro. Los tokens de acceso, credenciales Clerk importadas, tokens de relay y la clave P-256 con alcance de app viven en el vault de Keychain `gg.t3tools.t3notch`. Los diagnósticos excluyen deliberadamente cabeceras de autorización, pruebas DPoP, credenciales de emparejamiento, tokens Clerk, cuerpos de credenciales OAuth y claves privadas.
+T3Notch renueva las sesiones directamente en `/oauth/token`. Si se revoca una sesión, vuelve a emparejar la máquina. Los perfiles de `UserDefaults` solo guardan nombres, direcciones y preferencias. El llavero `gg.t3tools.t3notch` guarda los tokens de acceso y la clave P-256.
 
 ## Ajustes
 
@@ -149,7 +131,7 @@ Los perfiles remotos en `UserDefaults` contienen solo etiquetas, URLs de endpoin
 | Confeti en merges | el `ConfettiOverlay` en el panel expandido |
 | Observar ramas para merges | el temporizador de 15s de merge |
 | Preguntar a GitHub sobre pull requests | el forge de `MergeWatcher`: `.gh` o `.disabled` |
-| Filas de actividad | `deriveRecentActivity(limit:)` |
+| Filas de actividad | `ThreadProjection.recentActivity(limit:relativeTo:)` |
 | Filas de tareas | el límite de filas de la lista de tareas y su "+N más" |
 | Pantalla | `NotchGeometry.preferredScreen(named:)` |
 | Iniciar al login | `SMAppService.mainApp` |
@@ -184,33 +166,33 @@ Actualizaciones
 
 ## Cómo funciona
 
-- **T3NotchCore** — modelos, autorización DPoP, clientes de emparejamiento y Connect, sondeo por máquina, coordinación multi-entorno y derivaciones. Sin UI, y la única parte que está bajo prueba.
+- **T3NotchCore** — modelos, autorización DPoP, emparejamiento directo, sondeo por máquina, coordinación multi-entorno y derivaciones. Sin UI, y la única parte que está bajo prueba.
 - **T3Notch** — el panel de AppKit y las vistas de SwiftUI.
 
 Una sesión por entorno habilitado hace sondeo a `/api/orchestration/shell` y `/api/orchestration/threads/:id` de manera adaptativa. Los IDs compuestos de entorno/hilo mantienen iguales los IDs locales del servidor de no colisionar, y el despacho siempre es enrutado de vuelta al entorno que originó.
-Un transporte WebSocket Effect-RPC puede reemplazar `PollingTransport` más adelante detrás del mismo protocolo `T3Transport`.
+Las lecturas usan la cabecera `x-t3-orchestration-protocol: 2`. Las respuestas e interrupciones usan `orchestration.dispatchCommand` en `/ws?orchestrationProtocol=2` con la autorización de la máquina de origen, sin incluir tokens en la URL.
 
 Los logotipos de proveedor son los mismos vectores que usa la app web de T3 Code (`apps/web/src/components/Icons.tsx`), analizados en runtime por `SVGPath.swift`, para que se mantengan fieles al píxel sin empaquetar activos de imagen. El nombre de máquina, OS y arquitectura vienen de `/.well-known/t3/environment`.
 
 ### Streams de detalle
 
-El detalle del hilo — actividad, tareas, contexto, prompts pendientes — viaja en un `AsyncStream` de larga duración por cada hilo enfocado. `threadDetail(_:)` entrega un stream *nuevo* y termina el anterior, así solo debe ser llamado cuando el foco realmente cambia: `setFocusedThread` deliberadamente no lo llama, y `subscribeDetail` ignora solicitudes para el hilo que ya sigue. Re-suscribir en cada snapshot de shell en blanco en blanco silenciosamente la mitad inferior del panel.
+Cada hilo seleccionado tiene su propio `AsyncStream` de detalles. Cambiar de hilo reemplaza el stream; actualizar el mismo hilo lo mantiene abierto.
 
 ### El feed de actividad
 
-Cada par `tool.started`/`tool.completed` se pliega en una sola fila. Los dos no llevan un id compartido, y los comandos rápidos registran ambos dentro del mismo milisegundo sin campo `sequence`, así `orderedActivities` rompe empates por orden de ciclo de vida: sin eso, la mitad de todos los comandos finalizados se leen como aún en curso, y el mismo empate podría dejar una aprobación resuelta como pendiente. Los comandos se desenrollan del `/bin/zsh -lc "…"` que el agente los corre, y las rutas de archivos cambiados se muestran relativas al worktree.
+El feed muestra cada comando, cambio, búsqueda o herramienta de `projection.turnItems` según su orden y estado. Las solicitudes pendientes vienen de `runtimeRequests`, las tareas de `todo_list` y el uso de contexto de los turnos del proveedor.
 
 ### Agentes finalizados
 
-Un agente finalizado permanece fijado como una tarjeta Hecho hasta que es revisado, en lugar de pasar rápidamente. Su barra de revisión está al pie del panel, bajo lo que el agente realmente hizo. Dos cosas la limpian: presionar **Abrir en T3 Code** en el notch, o estabilizar el hilo en T3 Code (`settledAt`). El propio estado de lectura de T3 Code vive en el almacenamiento local del renderer (`threadLastVisitedAtById`) y no se expone vía HTTP, así que simplemente abrir el hilo en la ventana de T3 Code no puede limpiar el notch. Los hilos que ya habían finalizado cuando el notch arrancó se tratan como vistos, así la primera instantánea no fija todo el historial.
+La tarjeta permanece fijada hasta que la descartas, abres el hilo o T3 Code informa de `settledAt` o de una visita posterior a la finalización (`lastVisitedAt`). El primer sondeo no fija el historial.
 
-**Abrir en T3 Code** lleva la app de escritorio al frente cuando está corriendo y solo cae en una pestaña de navegador cuando no. T3 Code registra `t3code://` pero no maneja rutas de hilos: una segunda instancia simplemente revela la ventana existente, así la app llega a cualquier hilo que ya estuviera mostrando en lugar del de la notch. La activación va a través de LaunchServices (`NSWorkspace.openApplication`), porque `NSRunningApplication.activate()` es ignorada para un llamador que no es él mismo activo, lo cual el panel de notch no-activador nunca es. Desactiva **Abrir en la app de T3 Code** para siempre usar el navegador, que hace deep-link al hilo exacto.
+**Abrir en T3 Code** usa `t3code://threads/<entorno>/<hilo>` si la aplicación está en ejecución. En caso contrario abre `/<entorno>/<hilo>` en el navegador. Puedes desactivar la opción para usar siempre el navegador.
 
 ### Detectar merges
 
-El estado de merge solo se sirve vía el RPC de WebSocket de T3 Code (`subscribeVcsStatus`, `getVcsStatus`) y esta app habla el API de orquestación HTTP, así merges se encuentran sin preguntárselo. Dos fuentes se consultan, las mismas dos que usa T3 Code:
+T3Notch consulta primero las solicitudes de cambio vinculadas en el servidor local. Para las ramas sin datos vinculados, quedan dos comprobaciones:
 
-- **El forge**, vía `gh pr list --head <branch> --state merged --limit 1`, como máximo una vez por minuto por rama. Esta es la única fuente que puede ver un merge squash: squashing reescribe los commits, así una rama mergeada con squash nunca es un ancestro de su base y ningún git local dirá lo contrario. También es lo que el mismo T3 Code impulsa, lo cual es por qué auto-estabiliza un hilo tan pronto como su solicitud de cambio reporta `merged`. Solo los pull requests mergeados después del inicio cuentan, así el historial permanece tranquilo. Un `gh` faltante, no-autorizado o no-forge hace back-off 15 minutos en lugar de spawnear un proceso por sondeo.
+- **GitHub**, con `gh pr list --head <branch> --state merged --limit 1`, para detectar squash merges. Puedes desactivar esta consulta en Ajustes.
 - **El repositorio local**, para ramas que aterrizan como un merge commit real o un fast-forward: `git rev-list --count <base>..<branch>` contra el trunk y `origin/HEAD`, de solo lectura, con `GIT_OPTIONAL_LOCKS=0`. Aquí un merge se reporta solo para una rama que fue vista llevando commits que la base carecía y luego dejó de llevarlos, porque "contenido por main" también es verdad de dos no-merges: un hilo que hace seguimiento al trunk, y una rama de worktree fresca que aún no ha comprometido nada.
 
 Las ramas permanecen observadas hasta por 12 horas después de que su hilo deja de aparecer en el notch. Un pull request es usualmente mergeado bien después de que el agente para, y T3 Code auto-estabiliza el hilo tan pronto como ve el merge: así un vigilante que solo mirara hilos listados actualmente se volvería ciego exactamente cuando el merge aterriza.
@@ -225,7 +207,7 @@ Instalar es una descarga, un `ditto -x` en un directorio temporal *en el propio 
 
 ### Relojes
 
-Las etiquetas de transcurrido leen un observable `clock` en el store que tickea una vez por segundo mientras el panel es visible y algún turno aún está abierto. Leer `Date()` dentro de una etiqueta parece equivalente pero se congela: SwiftUI re-renderiza en cambio observable, no en el paso del tiempo, así la etiqueta solo se movió cuando algo más lo hizo: lo cual, con el mouse quieto, era nada. Los turnos finalizados se clampan a su `completedAt` en lugar de contar hacia arriba para siempre.
+Las etiquetas de transcurrido leen un observable `clock` en el store que tickea una vez por segundo mientras el panel es visible y algún turno aún está abierto. Leer `Date()` dentro de una etiqueta parece equivalente pero se congela: SwiftUI re-renderiza en cambio observable, no en el paso del tiempo, así la etiqueta solo se movió cuando algo más lo hizo: lo cual, con el mouse quieto, era nada. Los turnos finalizados se clampan a su `latestRunCompletedAt` en lugar de contar hacia arriba para siempre.
 
 ### Ventanas y el panel
 
@@ -240,6 +222,8 @@ export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 swift build
 swift test
 ```
+
+Para probar la integración en un servidor local temporal, ejecuta `T3NOTCH_SMOKE_CLI="$(command -v t3)" swift test --filter isolatedT3Server`. La prueba crea y renombra un hilo vacío, empareja y renueva una sesión y comprueba que falle una interrupción inválida. No inicia ningún agente.
 
 Abre `Package.swift` en Xcode para vistas previas y debugging.
 

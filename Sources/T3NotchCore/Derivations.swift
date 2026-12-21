@@ -12,7 +12,6 @@ public enum AgentAwarenessPhase: String, Sendable, Equatable, CaseIterable {
     case stale
 }
 
-/// Port of `resolveThreadAwarenessPhase` from packages/shared/src/agentAwareness.ts
 public func resolveThreadAwarenessPhase(_ thread: ThreadShell) -> AgentAwarenessPhase? {
     if thread.hasPendingApprovals {
         return .waitingForApproval
@@ -20,31 +19,21 @@ public func resolveThreadAwarenessPhase(_ thread: ThreadShell) -> AgentAwareness
     if thread.hasPendingUserInput {
         return .waitingForInput
     }
-    if thread.session?.status == "error" || thread.latestTurn?.state == "error" {
-        return .failed
+    switch thread.activityRunStatus ?? thread.status {
+    case "preparing", "starting": return .starting
+    case "running", "waiting": return .running
+    case "failed": return .failed
+    case "completed":
+        let working = thread.pendingBackgroundTasks?.contains {
+            $0.awaited == true || $0.kind == "subagent" || $0.kind == "background_task"
+                || (thread.latestRunBackgroundWake == true && $0.kind == "monitor"
+                    && !$0.taskId.hasPrefix("pull-request-watch:"))
+        }
+        return working == true ? .running : .completed
+    case "interrupted" where thread.latestRunCompletedAt != nil: return .completed
+    case "idle" where thread.settledAt != nil: return .completed
+    default: return nil
     }
-    if thread.session?.status == "starting" {
-        return .starting
-    }
-    if thread.session?.status == "running" || thread.latestTurn?.state == "running" {
-        return .running
-    }
-    if thread.latestTurn?.state == "completed" {
-        return .completed
-    }
-    // A turn that finished can still read as "interrupted" here: session
-    // teardown settles still-running turns by session status, and that write
-    // can race the turn.completed one. completedAt survives the race.
-    if thread.latestTurn?.state == "interrupted", thread.latestTurn?.completedAt != nil {
-        return .completed
-    }
-    if thread.session?.status == "ready"
-        || thread.session?.status == "idle"
-        || thread.session?.status == "stopped"
-    {
-        return .completed
-    }
-    return nil
 }
 
 /// Keep the current card only while it remains active. Otherwise move to the
@@ -73,12 +62,19 @@ public func headline(for phase: AgentAwarenessPhase) -> String {
 
 // MARK: - Pending approvals / user input
 
+public struct ApprovalOption: Decodable, Sendable, Equatable {
+    public let label: String
+    public let decision: ApprovalDecision
+    public let warning: String?
+}
+
 public struct PendingApproval: Sendable, Equatable, Identifiable {
     public var id: String { requestId }
     public var requestId: String
     public var requestKind: String
     public var createdAt: String
     public var detail: String?
+    public var options: [ApprovalOption]?
 
     public init(requestId: String, requestKind: String, createdAt: String, detail: String? = nil) {
         self.requestId = requestId
@@ -88,10 +84,11 @@ public struct PendingApproval: Sendable, Equatable, Identifiable {
     }
 }
 
-public struct UserInputOption: Sendable, Equatable, Identifiable {
+public struct UserInputOption: Decodable, Sendable, Equatable, Identifiable {
     public var id: String { label }
     public var label: String
     public var description: String
+    public var value: String?
 
     public init(label: String, description: String) {
         self.label = label
@@ -99,12 +96,12 @@ public struct UserInputOption: Sendable, Equatable, Identifiable {
     }
 }
 
-public struct UserInputQuestion: Sendable, Equatable, Identifiable {
+public struct UserInputQuestion: Decodable, Sendable, Equatable, Identifiable {
     public var id: String
     public var header: String
     public var question: String
     public var options: [UserInputOption]
-    public var multiSelect: Bool
+    public var multiSelect: Bool?
 
     public init(
         id: String,
@@ -133,75 +130,6 @@ public struct PendingUserInput: Sendable, Equatable, Identifiable {
         self.questions = questions
     }
 }
-
-public func derivePendingApprovals(from activities: [ThreadActivity]) -> [PendingApproval] {
-    var openByRequestId: [String: PendingApproval] = [:]
-    for activity in orderedActivities(activities) {
-        let payload = activity.payload?.objectValue
-        guard let requestId = payload?["requestId"]?.stringValue else { continue }
-        let detail = payload?["detail"]?.stringValue
-        let requestKind =
-            payload?["requestKind"]?.stringValue.flatMap(normalizedRequestKind)
-            ?? requestKind(fromRequestType: payload?["requestType"])
-
-        if activity.kind == "approval.requested", let requestKind {
-            openByRequestId[requestId] = PendingApproval(
-                requestId: requestId,
-                requestKind: requestKind,
-                createdAt: activity.createdAt,
-                detail: detail
-            )
-            continue
-        }
-
-        if activity.kind == "approval.resolved" {
-            openByRequestId.removeValue(forKey: requestId)
-            continue
-        }
-
-        if activity.kind == "provider.approval.respond.failed",
-           isStalePendingRequestFailureDetail(detail)
-        {
-            openByRequestId.removeValue(forKey: requestId)
-        }
-    }
-
-    return openByRequestId.values.sorted { $0.createdAt < $1.createdAt }
-}
-
-public func derivePendingUserInputs(from activities: [ThreadActivity]) -> [PendingUserInput] {
-    var openByRequestId: [String: PendingUserInput] = [:]
-    for activity in orderedActivities(activities) {
-        let payload = activity.payload?.objectValue
-        guard let requestId = payload?["requestId"]?.stringValue else { continue }
-        let detail = payload?["detail"]?.stringValue
-
-        if activity.kind == "user-input.requested" {
-            guard let questions = parseUserInputQuestions(payload) else { continue }
-            openByRequestId[requestId] = PendingUserInput(
-                requestId: requestId,
-                createdAt: activity.createdAt,
-                questions: questions
-            )
-            continue
-        }
-
-        if activity.kind == "user-input.resolved" {
-            openByRequestId.removeValue(forKey: requestId)
-            continue
-        }
-
-        if activity.kind == "provider.user-input.respond.failed",
-           isStalePendingRequestFailureDetail(detail)
-        {
-            openByRequestId.removeValue(forKey: requestId)
-        }
-    }
-
-    return openByRequestId.values.sorted { $0.createdAt < $1.createdAt }
-}
-
-// MARK: - Plan / context
 
 public enum PlanStepStatus: String, Sendable, Equatable {
     case pending
@@ -232,40 +160,6 @@ public struct ActivePlanState: Sendable, Equatable {
     }
 }
 
-public func deriveActivePlanState(
-    from activities: [ThreadActivity],
-    latestTurnId: String?
-) -> ActivePlanState? {
-    let ordered = orderedActivities(activities)
-    let planActivities = ordered.filter { $0.kind == "turn.plan.updated" }
-    let latest: ThreadActivity?
-    if let latestTurnId,
-       let fromTurn = planActivities.last(where: { $0.turnId == latestTurnId })
-    {
-        latest = fromTurn
-    } else {
-        latest = planActivities.last
-    }
-    guard let latest else { return nil }
-    guard let planArray = latest.payload?["plan"]?.arrayValue else { return nil }
-
-    var steps: [PlanStep] = []
-    for entry in planArray {
-        guard let object = entry.objectValue,
-              let step = object["step"]?.stringValue,
-              let statusRaw = object["status"]?.stringValue,
-              let status = PlanStepStatus(rawValue: statusRaw)
-        else { continue }
-        steps.append(PlanStep(step: step, status: status))
-    }
-    guard !steps.isEmpty else { return nil }
-    return ActivePlanState(
-        explanation: latest.payload?["explanation"]?.stringValue,
-        steps: steps,
-        updatedAt: latest.createdAt
-    )
-}
-
 public struct ContextWindowSnapshot: Sendable, Equatable {
     public var usedTokens: Double
     public var maxTokens: Double?
@@ -291,35 +185,6 @@ public struct ContextWindowSnapshot: Sendable, Equatable {
     }
 }
 
-public func deriveLatestContextWindowSnapshot(
-    from activities: [ThreadActivity]
-) -> ContextWindowSnapshot? {
-    for activity in activities.reversed() {
-        guard activity.kind == "context-window.updated" else { continue }
-        guard let usedTokens = activity.payload?["usedTokens"]?.numberValue, usedTokens >= 0 else {
-            continue
-        }
-        let maxTokens = activity.payload?["maxTokens"]?.numberValue
-        let usedPercentage: Double?
-        if let maxTokens, maxTokens > 0 {
-            usedPercentage = min(100, (usedTokens / maxTokens) * 100)
-        } else {
-            usedPercentage = nil
-        }
-        return ContextWindowSnapshot(
-            usedTokens: usedTokens,
-            maxTokens: maxTokens,
-            usedPercentage: usedPercentage,
-            toolUses: activity.payload?["toolUses"]?.numberValue,
-            durationMs: activity.payload?["durationMs"]?.numberValue,
-            updatedAt: activity.createdAt
-        )
-    }
-    return nil
-}
-
-// MARK: - Recent activity
-
 public enum ActivityEventKind: Sendable, Equatable {
     case command
     case fileChange
@@ -333,7 +198,6 @@ public enum ActivityEventKind: Sendable, Equatable {
 public struct ActivityEvent: Sendable, Equatable, Identifiable {
     public var id: String
     public var kind: ActivityEventKind
-    /// The server's own wording, minus the lifecycle suffix — "Ran command".
     public var label: String
     /// What it acted on: the command line, or the path(s) touched.
     public var detail: String?
@@ -357,114 +221,98 @@ public struct ActivityEvent: Sendable, Equatable, Identifiable {
     }
 }
 
-/// The newest `limit` tool actions, one row per action, oldest first.
-///
-/// `tool.started` and `tool.completed` are separate activities that share no
-/// correlation id, so they are folded back together here — otherwise every
-/// command would be listed twice, once running and once done. Paths are made
-/// relative to `root` (the worktree) to fit a notch-width row.
-public func deriveRecentActivity(
-    from activities: [ThreadActivity],
-    limit: Int = 5,
-    relativeTo root: String? = nil
-) -> [ActivityEvent] {
-    guard limit > 0 else { return [] }
-    var rows: [ActivityEvent] = []
-
-    for activity in orderedActivities(activities) {
-        guard activity.tone == "tool" || activity.kind.hasPrefix("tool.") else { continue }
-        // `tool.updated` carries process plumbing under a bare "Tool updated"
-        // summary; whichever row it belongs to is already listed.
-        guard activity.kind != "tool.updated" else { continue }
-
-        let payload = activity.payload?.objectValue
-        let label = toolActivityLabel(activity.summary)
-        guard !label.isEmpty else { continue }
-        let kind = toolActivityKind(itemType: payload?["itemType"]?.stringValue, label: label)
-        let detail = toolActivityDetail(payload, relativeTo: root)
-        let isCompletion = activity.kind == "tool.completed"
-
-        if isCompletion, let index = openRowIndex(in: rows, kind: kind, detail: detail) {
-            rows[index].label = label
-            // Only a completion knows which files a change touched.
-            rows[index].detail = detail ?? rows[index].detail
-            rows[index].isRunning = false
-            rows[index].createdAt = activity.createdAt
-            // Finishing is the newest thing that happened, so the row moves last.
-            rows.append(rows.remove(at: index))
-            continue
+extension ThreadProjection {
+    private func pending(_ type: String) -> [(Request, TurnItem)] {
+        runtimeRequests.compactMap { request in
+            guard request.status == "pending", request.responseCapability.type != "not_resumable",
+                  let item = turnItems.last(where: { $0.type == type && $0.requestId == request.id })
+            else { return nil }
+            return (request, item)
         }
+    }
 
-        rows.append(
-            ActivityEvent(
-                id: activity.id,
-                kind: kind,
-                label: label,
-                detail: detail,
-                isRunning: !isCompletion,
-                createdAt: activity.createdAt
+    public var approvals: [PendingApproval] {
+        pending("approval_request").compactMap { request, item in
+            guard let kind = item.requestKind else { return nil }
+            var approval = PendingApproval(
+                requestId: request.id, requestKind: kind, createdAt: request.createdAt,
+                detail: item.prompt ?? item.reason ?? item.title
             )
+            approval.options = item.options
+            return approval
+        }
+    }
+
+    public var userInputs: [PendingUserInput] {
+        pending("user_input_request").compactMap { request, item in
+            guard let questions = item.questions, !questions.isEmpty,
+                  questions.allSatisfy({ !$0.options.isEmpty }) else { return nil }
+            return PendingUserInput(requestId: request.id, createdAt: request.createdAt, questions: questions)
+        }
+    }
+
+    public var plan: ActivePlanState? {
+        guard let item = turnItems.filter({ $0.type == "todo_list" }).max(by: { $0.ordinal < $1.ordinal }),
+              let steps = item.steps, !steps.isEmpty else { return nil }
+        return ActivePlanState(
+            explanation: item.explanation,
+            steps: steps.map {
+                PlanStep(step: $0.text, status: $0.status == "running" ? .inProgress :
+                    PlanStepStatus(rawValue: $0.status) ?? .pending)
+            },
+            updatedAt: item.updatedAt
         )
     }
 
-    return Array(rows.suffix(limit))
-}
+    public var contextWindow: ContextWindowSnapshot? {
+        guard let usage = providerTurns.compactMap(\.tokenUsage).max(by: { $0.updatedAt < $1.updatedAt })
+        else { return nil }
+        return ContextWindowSnapshot(
+            usedTokens: usage.usedTokens, maxTokens: usage.maxTokens,
+            usedPercentage: usage.maxTokens.flatMap { $0 > 0 ? usage.usedTokens * 100 / $0 : nil },
+            updatedAt: usage.updatedAt
+        )
+    }
 
-/// The running row a completion closes. Commands match on their command line,
-/// since several can be in flight; the other item types send no detail while
-/// running, so their type is all there is to match on.
-private func openRowIndex(
-    in rows: [ActivityEvent],
-    kind: ActivityEventKind,
-    detail: String?
-) -> Int? {
-    rows.lastIndex { row in
-        guard row.isRunning, row.kind == kind else { return false }
-        guard let rowDetail = row.detail, let detail else { return true }
-        return rowDetail == detail
+    public func recentActivity(limit: Int = 5, relativeTo root: String? = nil) -> [ActivityEvent] {
+        turnItems.sorted { $0.ordinal > $1.ordinal }
+            .lazy.compactMap { $0.event(relativeTo: root) }.prefix(limit).reversed()
     }
 }
 
-/// "Ran command started" -> "Ran command"; the row's own spinner says it's running.
-func toolActivityLabel(_ summary: String) -> String {
-    var value = summary.trimmingCharacters(in: .whitespacesAndNewlines)
-    for suffix in [" started", " completed", " complete"]
-    where value.lowercased().hasSuffix(suffix) {
-        value = String(value.dropLast(suffix.count))
-        break
+extension TurnItem {
+    func event(relativeTo root: String?) -> ActivityEvent? {
+        let kind: ActivityEventKind
+        let detail: String?
+        let label: String
+        switch type {
+        case "command_execution":
+            kind = .command
+            detail = input?.stringValue.flatMap(readableCommandDetail)
+            label = "Ran command"
+        case "file_change":
+            kind = .fileChange
+            let paths = changes?.map(\.path) ?? []
+            detail = (paths.first ?? fileName).map {
+                shortenedPath($0, relativeTo: root) + (paths.count > 1 ? " +\(paths.count - 1)" : "")
+            }
+            label = "File change"
+        case "file_search", "web_search":
+            kind = .search
+            detail = pattern ?? patterns?.first
+            label = "Search"
+        case "dynamic_tool":
+            kind = .tool
+            detail = toolName
+            label = "Tool"
+        default: return nil
+        }
+        return ActivityEvent(
+            id: id, kind: kind, label: title ?? label, detail: detail,
+            isRunning: ["pending", "running", "waiting"].contains(status),
+            createdAt: startedAt ?? updatedAt
+        )
     }
-    return value.trimmingCharacters(in: .whitespaces)
-}
-
-func toolActivityKind(itemType: String?, label: String) -> ActivityEventKind {
-    switch itemType {
-    case "command_execution": return .command
-    case "file_change": return .fileChange
-    case "web_search": return .search
-    case "mcp_tool_call", "dynamic_tool_call", "collab_agent_tool_call": return .tool
-    case "image_view": return .image
-    default: break
-    }
-    // Older activities predate `itemType`, so fall back on the wording.
-    let lowered = label.lowercased()
-    if lowered.hasPrefix("ran command") || lowered.hasPrefix("terminal") { return .command }
-    if lowered.hasPrefix("file change") || lowered.hasPrefix("changed file") { return .fileChange }
-    if lowered.hasPrefix("read file") { return .fileChange }
-    if lowered.contains("search") { return .search }
-    return .other
-}
-
-/// What the action acted on: its command line, or the file(s) it touched.
-func toolActivityDetail(_ payload: [String: JSONValue]?, relativeTo root: String?) -> String? {
-    if let raw = payload?["detail"]?.stringValue, let detail = readableCommandDetail(raw) {
-        return detail
-    }
-    // File changes name their paths in the completion data, never in `detail`.
-    let changes = payload?["data"]?["item"]?["changes"]?.arrayValue ?? []
-    let paths = changes.compactMap { $0["path"]?.stringValue }
-    guard let first = paths.first else { return nil }
-    let shortened = shortenedPath(first, relativeTo: root)
-    return paths.count > 1 ? "\(shortened) +\(paths.count - 1)" : shortened
 }
 
 /// Strips the shell wrapper agents run everything through, so a row reads
@@ -517,99 +365,4 @@ func shortenedPath(_ path: String, relativeTo root: String?) -> String {
     let components = path.split(separator: "/")
     guard components.count > 3 else { return path }
     return components.suffix(3).joined(separator: "/")
-}
-
-// MARK: - Helpers
-
-func orderedActivities(_ activities: [ThreadActivity]) -> [ThreadActivity] {
-    activities.sorted { lhs, rhs in
-        if let ls = lhs.sequence, let rs = rhs.sequence, ls != rs {
-            return ls < rs
-        }
-        if lhs.createdAt != rhs.createdAt {
-            return lhs.createdAt < rhs.createdAt
-        }
-        // Fast tools open and close inside the same millisecond, and with no
-        // sequence number id order is arbitrary — so fall back to lifecycle
-        // order, or a finished command reads as still running and a resolved
-        // approval reads as still pending.
-        if lifecycleRank(lhs.kind) != lifecycleRank(rhs.kind) {
-            return lifecycleRank(lhs.kind) < lifecycleRank(rhs.kind)
-        }
-        return lhs.id < rhs.id
-    }
-}
-
-/// Where a kind falls in an open -> update -> close lifecycle.
-private func lifecycleRank(_ kind: String) -> Int {
-    if kind.hasSuffix(".started") || kind.hasSuffix(".requested") { return 0 }
-    if kind.hasSuffix(".completed") || kind.hasSuffix(".resolved") || kind.hasSuffix(".failed") {
-        return 2
-    }
-    return 1
-}
-
-func normalizedRequestKind(_ value: String) -> String? {
-    switch value {
-    case "command", "file-read", "file-change":
-        return value
-    default:
-        return nil
-    }
-}
-
-func requestKind(fromRequestType requestType: JSONValue?) -> String? {
-    guard let raw = requestType?.stringValue else { return nil }
-    switch raw {
-    case "command_execution_approval", "exec_command_approval":
-        return "command"
-    case "file_read_approval":
-        return "file-read"
-    case "file_change_approval", "apply_patch_approval":
-        return "file-change"
-    default:
-        return nil
-    }
-}
-
-func isStalePendingRequestFailureDetail(_ detail: String?) -> Bool {
-    guard let detail else { return false }
-    let lowered = detail.lowercased()
-    return lowered.contains("not found")
-        || lowered.contains("already resolved")
-        || lowered.contains("no longer pending")
-        || lowered.contains("unknown request")
-}
-
-func parseUserInputQuestions(_ payload: [String: JSONValue]?) -> [UserInputQuestion]? {
-    guard let questions = payload?["questions"]?.arrayValue else { return nil }
-    var parsed: [UserInputQuestion] = []
-    for entry in questions {
-        guard let question = entry.objectValue,
-              let id = question["id"]?.stringValue,
-              let header = question["header"]?.stringValue,
-              let text = question["question"]?.stringValue,
-              let optionsRaw = question["options"]?.arrayValue
-        else { continue }
-
-        var options: [UserInputOption] = []
-        for optionEntry in optionsRaw {
-            guard let option = optionEntry.objectValue,
-                  let label = option["label"]?.stringValue,
-                  let description = option["description"]?.stringValue
-            else { continue }
-            options.append(UserInputOption(label: label, description: description))
-        }
-        guard !options.isEmpty else { continue }
-        parsed.append(
-            UserInputQuestion(
-                id: id,
-                header: header,
-                question: text,
-                options: options,
-                multiSelect: question["multiSelect"]?.boolValue == true
-            )
-        )
-    }
-    return parsed.isEmpty ? nil : parsed
 }

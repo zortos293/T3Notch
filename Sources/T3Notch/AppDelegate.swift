@@ -19,7 +19,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         label: "gg.t3tools.t3notch.network-monitor"
     )
     private let networkSatisfaction = OSAllocatedUnfairLock(initialState: true)
-    private var remoteRefreshTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -73,8 +72,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         networkMonitor.cancel()
-        remoteRefreshTimer?.invalidate()
-        remoteRefreshTimer = nil
         NSWorkspace.shared.notificationCenter.removeObserver(self)
     }
 
@@ -98,14 +95,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         networkMonitor.start(queue: networkMonitorQueue)
-        remoteRefreshTimer = Timer.scheduledTimer(
-            withTimeInterval: 60,
-            repeats: true
-        ) { [weak self] _ in
-            Task { @MainActor in
-                await self?.store.performRemoteMaintenance()
-            }
-        }
     }
 
     @objc private func macDidWake() {

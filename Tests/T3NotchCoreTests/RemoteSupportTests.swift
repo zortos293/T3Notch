@@ -84,14 +84,6 @@ private final class MemoryCredentialStore: RemoteCredentialStoring, @unchecked S
             try transform(&value)
         }
     }
-
-    func forgetT3Connect() throws {
-        lock.withLock {
-            value.importedT3Connect = nil
-            value.relayAccessTokens = [:]
-            value.connectEnvironmentCredentials = [:]
-        }
-    }
 }
 
 private final class Counter: @unchecked Sendable {
@@ -106,17 +98,6 @@ private final class Counter: @unchecked Sendable {
     }
 
     var count: Int { lock.withLock { value } }
-}
-
-private final class BooleanFlag: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value = false
-
-    func set() {
-        lock.withLock { value = true }
-    }
-
-    var isSet: Bool { lock.withLock { value } }
 }
 
 @Suite("Remote support", .serialized)
@@ -150,22 +131,13 @@ struct RemoteSupportTests {
         }
     }
 
-    @Test func connectConfigurationRejectsNonHostnameClerkFrontends() throws {
-        let invalidHosts = [
-            "attacker.example?x=$",
-            "user@attacker.example$",
-            "-invalid.example$",
-            "invalid..example$",
-        ]
-        for host in invalidHosts {
-            let encoded = Data(host.utf8).base64URLEncodedString()
-            #expect(throws: T3ConnectError.self) {
-                try T3ConnectConfiguration(
-                    clerkPublishableKey: "pk_test_\(encoded)",
-                    clerkJWTTemplate: "t3-relay",
-                    relayURL: #require(URL(string: "https://relay.example/"))
-                )
-            }
+    @Test func unwrapsOfficialPairingAppLinksAndRejectsOtherRoutes() throws {
+        let wrapped = "t3code://pair?pairingUrl=https%3A%2F%2Fmini.example%2Fpair%23token%3Dabc"
+        let target = try RemotePairingTarget(pairingURL: wrapped)
+        #expect(target.endpoint.baseURL.absoluteString == "https://mini.example/")
+        #expect(target.credential == "abc")
+        #expect(throws: RemotePairingError.self) {
+            try RemotePairingTarget(pairingURL: wrapped.replacingOccurrences(of: "//pair?", with: "//threads?"))
         }
     }
 
@@ -329,101 +301,50 @@ struct RemoteSupportTests {
                   "source": "direct"
                 }
               },
+              "connectEnvironmentCredentials": {"mini": {"accessToken": "obsolete"}},
               "relayAccessTokens": {}
             }
             """.utf8
         )
-        var document = try JSONDecoder().decode(RemoteCredentialDocument.self, from: legacy)
+        let document = try JSONDecoder().decode(RemoteCredentialDocument.self, from: legacy)
         #expect(document.environmentCredentials["mini"]?.accessToken == "direct")
-        #expect(document.connectEnvironmentCredentials.isEmpty)
-        document.connectEnvironmentCredentials["mini"] = RemoteAccessCredential(
-            accessToken: "connect",
-            expiresAt: .distantFuture,
-            source: .t3Connect
-        )
-        #expect(document.environmentCredentials["mini"]?.accessToken == "direct")
-        #expect(document.connectEnvironmentCredentials["mini"]?.accessToken == "connect")
+        let encoded = try JSONEncoder().encode(document)
+        #expect(!String(decoding: encoded, as: UTF8.self).contains("obsolete"))
         let roundTrip = try JSONDecoder().decode(
             RemoteCredentialDocument.self,
             from: JSONEncoder().encode(document)
         )
         #expect(roundTrip.version == RemoteCredentialDocument().version)
         #expect(roundTrip.environmentCredentials["mini"]?.accessToken == "direct")
-        #expect(roundTrip.connectEnvironmentCredentials["mini"]?.accessToken == "connect")
     }
 
-    @Test func electronV10FixtureDecryptsAndBadPaddingFailsClosed() throws {
-        let ciphertext = try #require(
-            Data(
-                base64Encoded:
-                    "qPuLJc1rfU5oMAZrXr+tZj73wg3t1E/d2w8h/hp8ODtm1jZymlm2llFkj9IzVEVl"
-                    + "SaCOshwel9iUDTb9FiH0aKeOXl9xviZHzHPatsw3reQaU4PbaCkbO7cJhopF04+R"
-            )
+    @Test func legacyProfilesRetainTheMachineForDirectPairing() throws {
+        let profile = EnvironmentProfile(
+            environmentID: EnvironmentID("mini"), label: "Mini",
+            directEndpoint: try ServerEndpoint(httpBaseURL: #require(URL(string: "https://relay.example"))),
+            source: .direct, enabled: false
         )
-        let decrypted = try ElectronSafeStorageImporter.decryptV10(
-            ciphertext,
-            password: Data("peanuts".utf8)
-        )
-        #expect(
-            decrypted
-                == "eyJhbGciOiJub25lIn0."
-                + "eyJpc3MiOiJodHRwczovL2NsZXJrLmV4YW1wbGUiLCJzdWIiOiJ1c2VyIn0."
-                + "signature"
-        )
-        var corrupted = ciphertext
-        corrupted[corrupted.index(before: corrupted.endIndex)] ^= 0xff
-        #expect(throws: ElectronSafeStorageError.self) {
-            try ElectronSafeStorageImporter.decryptV10(
-                corrupted,
-                password: Data("peanuts".utf8)
-            )
-        }
+        let encoded = try JSONEncoder().encode(profile)
+        let legacy = String(decoding: encoded, as: UTF8.self)
+            .replacingOccurrences(of: #""direct""#, with: #""t3Connect""#)
+        let restored = try JSONDecoder().decode(EnvironmentProfile.self, from: Data(legacy.utf8))
+        #expect(restored == EnvironmentProfile(
+            environmentID: profile.environmentID, label: "Mini", source: .direct, enabled: false
+        ))
+        #expect(try JSONDecoder().decode(EnvironmentProfile.self, from: encoded) == profile)
     }
 
-    @Test func electronDetectionRejectsUnsafeFilesAndNeverDecrypts() throws {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("T3Notch-import-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let file = directory.appendingPathComponent("clerk-tokens.json")
-        let json = #"{"__clerk_client_jwt":"enc:djEwY2lwaGVydGV4dA=="}"#
-        try Data(json.utf8).write(to: file)
-        try FileManager.default.setAttributes(
-            [.posixPermissions: NSNumber(value: Int16(0o600))],
-            ofItemAtPath: file.path
-        )
-        let importer = ElectronSafeStorageImporter(tokenFile: file)
-        if case .signedIn(let fingerprint) = importer.detect() {
-            #expect(!fingerprint.isEmpty)
-        } else {
-            Issue.record("A safe recognized record should be detected without Keychain access")
+    @Test func verifiesAuthenticatedFlagEvenOnHTTP200() async throws {
+        let session = mockSession { request in
+            (HTTPURLResponse(url: try #require(request.url), statusCode: 200, httpVersion: nil, headerFields: nil)!,
+             Data(#"{"authenticated":false}"#.utf8))
         }
-
-        try Data(#"{"__clerk_client_jwt":"plaintext"}"#.utf8).write(to: file)
-        if case .incompatible = importer.detect() {
-            // expected
-        } else {
-            Issue.record("Unsupported token formats must be rejected during detection")
-        }
-        try Data(json.utf8).write(to: file)
-
-        try FileManager.default.setAttributes(
-            [.posixPermissions: NSNumber(value: Int16(0o666))],
-            ofItemAtPath: file.path
-        )
-        if case .unsafePermissions = importer.detect() {
-            // expected
-        } else {
-            Issue.record("Group/world-writable token files must fail closed")
-        }
-
-        let link = directory.appendingPathComponent("linked.json")
-        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file)
-        if case .incompatible = ElectronSafeStorageImporter(tokenFile: link).detect() {
-            // expected
-        } else {
-            Issue.record("Symlink token files must fail closed")
-        }
+        defer { MockRemoteURLProtocol.handler = nil }
+        let client = T3HTTPClient(endpoint: ServerEndpoint(), authorizer: NoHTTPAuthorizer(), session: session)
+        do {
+            try await client.verifySession()
+            Issue.record("Anonymous session accepted")
+        } catch T3HTTPError.unauthorized {}
     }
 
     @Test func pairingExchangeUsesExactOAuthFieldsAndVerifiesSession() async throws {
@@ -451,6 +372,7 @@ struct RemoteSupportTests {
                     """
                     {
                       "environmentId": "stable-mini",
+                      "orchestrationProtocolVersion": 2,
                       "label": "Mac mini",
                       "platform": {"os": "darwin", "arch": "arm64"},
                       "serverVersion": "1.2.3"
@@ -546,7 +468,7 @@ struct RemoteSupportTests {
                 endpoint: try ServerEndpoint(
                     httpBaseURL: #require(URL(string: "https://offline.example"))
                 ),
-                token: "token",
+                authorizer: BearerHTTPAuthorizer(token: "token"),
                 session: session
             ),
             configuration: configuration
@@ -567,320 +489,32 @@ struct RemoteSupportTests {
         ])
     }
 
-    @Test func completeConnectChainSelectsSessionRotatesAndCachesTokens() async throws {
-        let configuration = try connectConfiguration()
-        var document = RemoteCredentialDocument()
-        document.importedT3Connect = ImportedT3ConnectCredential(
-            clerkClientJWT: clerkClientJWT(subject: "user"),
-            ciphertextFingerprint: "fingerprint"
-        )
-        let store = MemoryCredentialStore(document)
-        let observed = RequestLog()
-        let network = RequestLog()
+    @Test func concurrentRequestsShareDirectRenewalAndPersistRotatedToken() async throws {
+        let count = Counter()
         let session = mockSession { request in
-            network.append(request)
-            let path = request.url?.path ?? ""
-            let host = request.url?.host
-            let body: String
-            var headers = ["Content-Type": "application/json"]
-            switch (host, path) {
-            case ("clerk.example", "/v1/client"):
-                body =
-                    #"{"response":{"last_active_session_id":"session-1","sessions":[{"id":"session-1","status":"active"}]}}"#
-                headers["Authorization"] = "Bearer \(clerkClientJWT(subject: "rotated"))"
-            case ("clerk.example", "/v1/client/sessions/session-1/tokens/t3-relay"):
-                body = #"{"jwt":"clerk-template-token"}"#
-            case ("relay.example", "/v1/environments"):
-                body =
-                    #"{"environments":[{"environmentId":"mini-connect","label":"Relay mini","endpoint":{"httpBaseUrl":"https://remote.example/","wsBaseUrl":"wss://remote.example/","providerKind":"cloudflare_tunnel"},"linkedAt":"2026-07-27T00:00:00Z"}]}"#
-            case ("relay.example", "/v1/client/dpop-token"):
-                body =
-                    #"{"access_token":"relay-access","issued_token_type":"urn:ietf:params:oauth:token-type:access_token","token_type":"DPoP","expires_in":3600,"scope":"environment:status environment:connect"}"#
-            case ("relay.example", "/v1/environments/mini-connect/status"):
-                body =
-                    #"{"environmentId":"mini-connect","endpoint":{"httpBaseUrl":"https://remote.example/","wsBaseUrl":"wss://remote.example/","providerKind":"cloudflare_tunnel"},"status":"online","checkedAt":"2026-07-27T00:00:00Z"}"#
-            case ("relay.example", "/v1/environments/mini-connect/connect"):
-                body =
-                    #"{"environmentId":"mini-connect","endpoint":{"httpBaseUrl":"https://remote.example/","wsBaseUrl":"wss://remote.example/","providerKind":"cloudflare_tunnel"},"credential":"environment-bootstrap","expiresAt":"2026-07-27T01:00:00Z"}"#
-            case ("remote.example", "/oauth/token"):
-                body =
-                    #"{"access_token":"environment-access","token_type":"DPoP","expires_in":3600,"scope":"orchestration:read orchestration:operate"}"#
-            case ("remote.example", "/api/auth/session"):
-                body = #"{"authenticated":true}"#
-            case ("remote.example", "/.well-known/t3/environment"):
-                body =
-                    #"{"environmentId":"mini-connect","label":"Relay mini","platform":{"os":"darwin","arch":"arm64"},"serverVersion":"1.2.3"}"#
-            default:
-                throw URLError(.badURL)
-            }
-            return (
-                HTTPURLResponse(
-                    url: try #require(request.url),
-                    statusCode: 200,
-                    httpVersion: nil,
-                    headerFields: headers
-                )!,
-                Data(body.utf8)
-            )
+            #expect(request.url?.path == "/oauth/token")
+            _ = count.increment()
+            let body = #"{"access_token":"renewed","expires_in":3600,"token_type":"DPoP","scope":"orchestration:read orchestration:operate"}"#
+            return (HTTPURLResponse(url: try #require(request.url), statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                    Data(body.utf8))
         }
         defer { MockRemoteURLProtocol.handler = nil }
-        let signer = try DPoPSigner()
-        let client = T3ConnectClient(
-            configuration: configuration,
-            vault: store,
-            signer: signer,
-            session: session,
-            requestObserver: { observed.append($0) }
-        )
-        let environments = try await client.listEnvironments()
-        let environment = try #require(environments.first)
-        let result = try await client.connect(environment)
-
-        #expect(result.profile.environmentID == EnvironmentID("mini-connect"))
-        #expect(result.profile.source == .t3Connect)
-        #expect(result.profile.directEndpoint?.httpBaseURL.scheme == "https")
-        let saved = try store.document()
-        #expect(saved.importedT3Connect?.clerkClientJWT == clerkClientJWT(subject: "rotated"))
-        #expect(
-            saved.connectEnvironmentCredentials["mini-connect"]?.accessToken
-                == "environment-access"
-        )
-        #expect(saved.relayAccessTokens.values.first?.accessToken == "relay-access")
-
-        let relayExchange = try #require(
-            observed.requests.first { $0.url?.path == "/v1/client/dpop-token" }
-        )
-        let relayFields = formFields(try #require(relayExchange.httpBody))
-        #expect(relayFields["client_id"] == "t3-web")
-        #expect(relayFields["scope"] == "environment:status environment:connect")
-        #expect(relayFields["subject_token"] == "clerk-template-token")
-        #expect(relayExchange.value(forHTTPHeaderField: "DPoP") != nil)
-        let clerkClientRequest = try #require(
-            network.requests.first { $0.url?.path == "/v1/client" }
-        )
-        let clerkClientURL = try #require(clerkClientRequest.url)
-        let clerkQuery = try #require(
-            URLComponents(
-                url: clerkClientURL,
-                resolvingAgainstBaseURL: false
-            )
-        ).queryItems ?? []
-        let clerkQueryValues = Dictionary(
-            uniqueKeysWithValues: clerkQuery.compactMap { item in
-                item.value.map { (item.name, $0) }
-            }
-        )
-        // Pinned to the versions in T3 Code's current Clerk/Electron client contract.
-        #expect(clerkQueryValues["__clerk_api_version"] == "2026-05-12")
-        #expect(clerkQueryValues["_clerk_js_version"] == "6.25.7")
-        #expect(clerkQueryValues["_is_native"] == "1")
-        #expect(clerkQueryValues["_electron_sdk_version"] == "0.0.18")
-        #expect(clerkClientRequest.value(forHTTPHeaderField: "Clerk-API-Version") == nil)
-        let clerkTokenRequest = try #require(
-            network.requests.first {
-                $0.url?.path == "/v1/client/sessions/session-1/tokens/t3-relay"
-            }
-        )
-        #expect(
-            clerkTokenRequest.value(forHTTPHeaderField: "Content-Type")
-                == "application/x-www-form-urlencoded"
-        )
-        let status = try #require(
-            observed.requests.first {
-                $0.url?.path == "/v1/environments/mini-connect/status"
-            }
-        )
-        #expect(status.value(forHTTPHeaderField: "Authorization") == "DPoP relay-access")
-        #expect(status.value(forHTTPHeaderField: "DPoP") != nil)
-        let connect = try #require(
-            observed.requests.first {
-                $0.url?.path == "/v1/environments/mini-connect/connect"
-            }
-        )
-        let connectBody = try #require(connect.httpBody)
-        let connectObject = try JSONSerialization.jsonObject(with: connectBody)
-        let connectJSON = try #require(connectObject as? [String: String])
-        let thumbprint = try await signer.thumbprint()
-        #expect(connectJSON["clientProofKeyThumbprint"] == thumbprint)
-        #expect(
-            network.requests.contains {
-                $0.url?.path == "/api/auth/session"
-                    && $0.value(forHTTPHeaderField: "Authorization")
-                        == "DPoP environment-access"
-            }
-        )
-    }
-
-    @Test func connectRejectsInactiveClerkSessionAndPurgesOn401() async throws {
-        let configuration = try connectConfiguration()
-        var document = RemoteCredentialDocument()
-        document.importedT3Connect = ImportedT3ConnectCredential(
-            clerkClientJWT: clerkClientJWT(subject: "user"),
-            ciphertextFingerprint: "fingerprint"
-        )
-        document.relayAccessTokens["old"] = RemoteAccessCredential(
-            accessToken: "old",
-            expiresAt: .distantFuture,
-            source: .t3Connect
-        )
-        document.connectEnvironmentCredentials["mini"] = RemoteAccessCredential(
-            accessToken: "old-env",
-            expiresAt: .distantFuture,
-            source: .t3Connect
-        )
-        let store = MemoryCredentialStore(document)
-        let rejectClerkClient = BooleanFlag()
-        let session = mockSession { request in
-            guard request.url?.path == "/v1/client" else {
-                throw URLError(.badURL)
-            }
-            let status = rejectClerkClient.isSet ? 401 : 200
-            let body = rejectClerkClient.isSet
-                ? #"{"code":"unauthorized"}"#
-                : #"{"last_active_session_id":null,"sessions":[{"id":"session-1","status":"ended"}]}"#
-            return (
-                HTTPURLResponse(
-                    url: try #require(request.url),
-                    statusCode: status,
-                    httpVersion: nil,
-                    headerFields: ["Content-Type": "application/json"]
-                )!,
-                Data(body.utf8)
-            )
-        }
-        defer { MockRemoteURLProtocol.handler = nil }
-        let client = T3ConnectClient(
-            configuration: configuration,
-            vault: store,
-            signer: try DPoPSigner(),
-            session: session
-        )
-        do {
-            _ = try await client.listEnvironments()
-            Issue.record("Inactive sessions must be refused")
-        } catch T3ConnectError.invalidClerkSession {
-            // expected
-        }
-        // Move the Clerk client endpoint into its 401 phase.
-        rejectClerkClient.set()
-        do {
-            _ = try await client.listEnvironments()
-            Issue.record("A Clerk 401 must require import again")
-        } catch T3ConnectError.unauthorized {
-            // expected
-        }
-        let purged = try store.document()
-        #expect(purged.importedT3Connect == nil)
-        #expect(purged.relayAccessTokens.isEmpty)
-        #expect(purged.connectEnvironmentCredentials.isEmpty)
-    }
-
-    @Test func connectUsesSoleSignedInSessionWhenLastActiveSessionIsMissing() async throws {
-        let configuration = try connectConfiguration()
-        var document = RemoteCredentialDocument()
-        document.importedT3Connect = ImportedT3ConnectCredential(
-            clerkClientJWT: clerkClientJWT(subject: "user"),
-            ciphertextFingerprint: "fingerprint"
-        )
-        let store = MemoryCredentialStore(document)
-        let session = mockSession { request in
-            let path = request.url?.path ?? ""
-            let body: String
-            switch path {
-            case "/v1/client":
-                body =
-                    #"{"response":{"last_active_session_id":null,"sessions":[{"id":"session-1","status":"active"}]}}"#
-            case "/v1/client/sessions/session-1/tokens/t3-relay":
-                body = #"{"jwt":"clerk-template-token"}"#
-            case "/v1/environments":
-                body = #"{"environments":[]}"#
-            default:
-                throw URLError(.badURL)
-            }
-            return (
-                HTTPURLResponse(
-                    url: try #require(request.url),
-                    statusCode: 200,
-                    httpVersion: nil,
-                    headerFields: ["Content-Type": "application/json"]
-                )!,
-                Data(body.utf8)
-            )
-        }
-        defer { MockRemoteURLProtocol.handler = nil }
-        let client = T3ConnectClient(
-            configuration: configuration,
-            vault: store,
-            signer: try DPoPSigner(),
-            session: session
-        )
-
-        #expect(try await client.listEnvironments().isEmpty)
-    }
-
-    @Test func rejectedRelayTokenIsInvalidatedAndRetriedExactlyOnce() async throws {
-        let configuration = try connectConfiguration()
-        var document = RemoteCredentialDocument()
-        document.importedT3Connect = ImportedT3ConnectCredential(
-            clerkClientJWT: clerkClientJWT(subject: "user"),
-            ciphertextFingerprint: "fingerprint"
-        )
-        let store = MemoryCredentialStore(document)
-        let exchanges = Counter()
-        let statuses = Counter()
-        let session = mockSession { request in
-            let path = request.url?.path ?? ""
-            let body: String
-            let statusCode: Int
-            switch path {
-            case "/v1/client":
-                body =
-                    #"{"last_active_session_id":"session-1","sessions":[{"id":"session-1","status":"active"}]}"#
-                statusCode = 200
-            case "/v1/client/sessions/session-1/tokens/t3-relay":
-                body = #"{"jwt":"clerk-template-token"}"#
-                statusCode = 200
-            case "/v1/client/dpop-token":
-                let number = exchanges.increment()
-                body =
-                    #"{"access_token":"relay-\#(number)","issued_token_type":"urn:ietf:params:oauth:token-type:access_token","token_type":"DPoP","expires_in":3600,"scope":"environment:status environment:connect"}"#
-                statusCode = 200
-            case "/v1/environments/mini/status":
-                let number = statuses.increment()
-                statusCode = number == 1 ? 401 : 200
-                body = number == 1
-                    ? #"{"code":"auth_invalid"}"#
-                    : #"{"environmentId":"mini","status":"online"}"#
-            default:
-                throw URLError(.badURL)
-            }
-            return (
-                HTTPURLResponse(
-                    url: try #require(request.url),
-                    statusCode: statusCode,
-                    httpVersion: nil,
-                    headerFields: ["Content-Type": "application/json"]
-                )!,
-                Data(body.utf8)
-            )
-        }
-        defer { MockRemoteURLProtocol.handler = nil }
-        let client = T3ConnectClient(
-            configuration: configuration,
-            vault: store,
-            signer: try DPoPSigner(),
-            session: session
-        )
-        let environment = T3ConnectEnvironment(
-            environmentID: EnvironmentID("mini"),
-            label: "Mini",
-            endpoint: nil,
-            linkedAt: nil
-        )
-        #expect(try await client.status(environment))
-        #expect(exchanges.count == 2)
-        #expect(statuses.count == 2)
-        #expect(try store.document().relayAccessTokens.values.first?.accessToken == "relay-2")
+        let endpoint = ServerEndpoint()
+        let profile = EnvironmentProfile(environmentID: EnvironmentID("mini"), label: "Mini",
+                                         directEndpoint: endpoint, source: .direct)
+        let credential = RemoteAccessCredential(accessToken: "old", expiresAt: .now, source: .direct)
+        let vault = MemoryCredentialStore()
+        try vault.update { $0.environmentCredentials["mini"] = credential }
+        let auth = PairedHTTPAuthorizer(profile: profile, credential: credential, signer: try DPoPSigner(),
+                                        vault: vault, session: session)
+        let request = URLRequest(url: endpoint.baseURL)
+        async let first = auth.authorize(request)
+        async let second = auth.authorize(request)
+        let signed = try await [first, second]
+        #expect(count.count == 1)
+        #expect(try vault.document().environmentCredentials["mini"]?.accessToken == "renewed")
+        #expect(signed.allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == "DPoP renewed" })
+        #expect(signed[0].value(forHTTPHeaderField: "DPoP") != signed[1].value(forHTTPHeaderField: "DPoP"))
     }
 }
 
@@ -924,21 +558,4 @@ private func formFields(_ data: Data) -> [String: String] {
         },
         uniquingKeysWith: { _, latest in latest }
     )
-}
-
-private func connectConfiguration() throws -> T3ConnectConfiguration {
-    let frontend = Data("clerk.example$".utf8).base64URLEncodedString()
-    return try T3ConnectConfiguration(
-        clerkPublishableKey: "pk_test_\(frontend)",
-        clerkJWTTemplate: "t3-relay",
-        relayURL: try #require(URL(string: "https://relay.example/"))
-    )
-}
-
-private func clerkClientJWT(subject: String) -> String {
-    let header = Data(#"{"alg":"none"}"#.utf8).base64URLEncodedString()
-    let payload = Data(
-        #"{"iss":"https://clerk.example","sub":"\#(subject)"}"#.utf8
-    ).base64URLEncodedString()
-    return "\(header).\(payload).signature"
 }

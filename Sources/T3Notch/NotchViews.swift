@@ -180,6 +180,9 @@ private struct ExpandedBody: View {
 
                 HeaderRow(store: store)
                 MachineRow(store: store)
+                if let actionError = store.actionError {
+                    Text(actionError).font(.caption).foregroundStyle(.orange)
+                }
 
                 if !store.recentActivity.isEmpty {
                     ActivityFeed(events: store.recentActivity)
@@ -195,6 +198,12 @@ private struct ExpandedBody: View {
 
                 if !store.pendingApprovals.isEmpty || !store.pendingUserInputs.isEmpty {
                     PromptCarousel(store: store)
+                        .id(store.focusedThreadId)
+                } else if let thread = store.focusedThread,
+                          thread.hasPendingApprovals || thread.hasPendingUserInput {
+                    Button("Respond in T3 Code") { store.openInT3Code(thread) }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.orange)
                 }
 
                 // Last, not first: what the agent did is what you look up for, and
@@ -449,6 +458,12 @@ private struct HeaderRow: View {
             }
             if let phase = store.focusedPhase {
                 PhaseChip(phase: phase)
+            }
+            if store.focusedThread?.activeRunId != nil, !store.isDemoRunning {
+                Button("Stop run", systemImage: "stop.circle") { store.interruptTurn() }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.plain)
+                    .help("Stop the active run")
             }
         }
     }
@@ -1010,6 +1025,9 @@ private struct PromptCarousel: View {
             }
         }
         .clipped()
+        .onChange(of: store.actionError) { _, error in
+            if error != nil { answered.removeAll() }
+        }
         .onChange(of: slides.map(\.id)) { _, ids in
             // Drop bookkeeping for requests the server has resolved.
             let live = Set(ids)
@@ -1092,11 +1110,20 @@ private struct ApprovalSlide: View {
                     .foregroundStyle(.white.opacity(0.85))
                     .lineLimit(4)
             }
-            HStack(spacing: 6) {
-                button("Approve", .accept, emphasis: true)
-                button("Always", .acceptForSession, emphasis: false)
-                button("Decline", .decline, emphasis: false)
-                button("Cancel", .cancel, emphasis: false)
+            if let options = approval.options, !options.isEmpty {
+                ForEach(options, id: \.decision) { option in
+                    button(option.label, option.decision, emphasis: option.decision == .accept)
+                    if let warning = option.warning {
+                        Text(warning).font(.caption).foregroundStyle(.orange)
+                    }
+                }
+            } else {
+                HStack(spacing: 6) {
+                    button("Approve", .accept, emphasis: true)
+                    button("Session", .acceptForSession, emphasis: false)
+                    button("Decline", .decline, emphasis: false)
+                    button("Cancel", .cancel, emphasis: false)
+                }
             }
         }
     }
@@ -1134,20 +1161,21 @@ private struct QuestionSlide: View {
                 .fixedSize(horizontal: false, vertical: true)
 
             ForEach(question.options) { option in
-                let isOn = selection.contains(option.label)
+                let value = option.value ?? option.label
+                let isOn = selection.contains(value)
                 Button {
-                    if question.multiSelect {
-                        onToggle(option.label)
+                    if question.multiSelect == true {
+                        onToggle(value)
                     } else {
-                        onAnswer(.string(option.label))
+                        onAnswer(.string(value))
                     }
                 } label: {
                     HStack(alignment: .top, spacing: 8) {
                         Image(
                             systemName: isOn
-                                ? (question.multiSelect
+                                ? (question.multiSelect == true
                                     ? "checkmark.square.fill" : "checkmark.circle.fill")
-                                : (question.multiSelect ? "square" : "circle")
+                                : (question.multiSelect == true ? "square" : "circle")
                         )
                         .font(.system(size: 11))
                         .foregroundStyle(isOn ? Color.orange : Color.white.opacity(0.4))
@@ -1173,7 +1201,7 @@ private struct QuestionSlide: View {
                 .buttonStyle(.plain)
             }
 
-            if question.multiSelect {
+            if question.multiSelect == true {
                 Button(isLast ? "Submit" : "Next") {
                     onAnswer(.array(selection.sorted().map(JSONValue.string)))
                 }
@@ -1211,7 +1239,7 @@ private struct OnboardingView: View {
     @Bindable var store: AgentStore
     @State private var token = ""
 
-    private let tokenCommand = "npx -y t3@latest auth session issue --token-only"
+    private let tokenCommand = TokenMinting.command
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -1222,30 +1250,34 @@ private struct OnboardingView: View {
                 .font(.system(size: 10, weight: .medium, design: .rounded))
                 .foregroundStyle(.white.opacity(0.7))
                 .fixedSize(horizontal: false, vertical: true)
-            TextField("Bearer token", text: $token)
-                .textFieldStyle(.roundedBorder)
-                .font(.system(size: 10, design: .monospaced))
-            HStack(spacing: 8) {
-                Button("Connect") { store.submitManualToken(token) }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 11, weight: .semibold, design: .rounded))
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .foregroundStyle(.black)
-                    .background(Capsule().fill(Color.white))
+            if store.connectionState == .disconnected {
+                Button("Reconnect") { store.bootstrap() }
+            } else {
+                SecureField("Bearer token", text: $token)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 10, design: .monospaced))
+                HStack(spacing: 8) {
+                    Button("Connect") { store.submitManualToken(token) }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .foregroundStyle(.black)
+                        .background(Capsule().fill(Color.white))
 
-                Button {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(tokenCommand, forType: .string)
-                } label: {
-                    Label("Copy command", systemImage: "doc.on.doc")
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(tokenCommand, forType: .string)
+                    } label: {
+                        Label("Copy command", systemImage: "doc.on.doc")
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 10, weight: .semibold, design: .rounded))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .foregroundStyle(.white.opacity(0.85))
+                    .background(Capsule().fill(Color.white.opacity(0.12)))
                 }
-                .buttonStyle(.plain)
-                .font(.system(size: 10, weight: .semibold, design: .rounded))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .foregroundStyle(.white.opacity(0.85))
-                .background(Capsule().fill(Color.white.opacity(0.12)))
             }
         }
     }

@@ -71,7 +71,6 @@ public final class PollingTransport: T3Transport, @unchecked Sendable {
         var detailTasks: [String: Task<Void, Never>] = [:]
         var detailContinuations: [String: AsyncStream<ThreadDetailSnapshot>.Continuation] = [:]
         var onConnectionStateChange: (@Sendable (ConnectionState) -> Void)?
-        var onRepeatedFailure: (@Sendable () -> Void)?
     }
 
     private let client: T3HTTPClient
@@ -85,13 +84,6 @@ public final class PollingTransport: T3Transport, @unchecked Sendable {
     public var onConnectionStateChange: (@Sendable (ConnectionState) -> Void)? {
         get { state.withLock(\.onConnectionStateChange) }
         set { state.withLock { $0.onConnectionStateChange = newValue } }
-    }
-    /// Called after a second and subsequent consecutive failure. Coordinators
-    /// use this signal to apply path-failover thresholds without making the
-    /// public connection state chatter on every backoff attempt.
-    public var onRepeatedFailure: (@Sendable () -> Void)? {
-        get { state.withLock(\.onRepeatedFailure) }
-        set { state.withLock { $0.onRepeatedFailure = newValue } }
     }
 
     public var connectionState: ConnectionState {
@@ -218,15 +210,11 @@ public final class PollingTransport: T3Transport, @unchecked Sendable {
                 if case .unauthorized = error {
                     setConnectionState(.unauthorized)
                 } else {
-                    if !setConnectionState(.disconnected) {
-                        state.withLock(\.onRepeatedFailure)?()
-                    }
+                    setConnectionState(.disconnected)
                 }
                 await applyBackoff(&backoffNanos)
             } catch {
-                if !setConnectionState(.disconnected) {
-                    state.withLock(\.onRepeatedFailure)?()
-                }
+                setConnectionState(.disconnected)
                 await applyBackoff(&backoffNanos)
             }
         }
@@ -270,8 +258,7 @@ public final class PollingTransport: T3Transport, @unchecked Sendable {
         continuation.finish()
     }
 
-    @discardableResult
-    private func setConnectionState(_ newState: ConnectionState) -> Bool {
+    private func setConnectionState(_ newState: ConnectionState) {
         let (changed, callback) = state.withLock { state
             -> (Bool, (@Sendable (ConnectionState) -> Void)?) in
             let changed = state.connectionState != newState
@@ -281,7 +268,6 @@ public final class PollingTransport: T3Transport, @unchecked Sendable {
         if changed {
             callback?(newState)
         }
-        return changed
     }
 
     private func sleepInterruptible(nanoseconds: UInt64) async {

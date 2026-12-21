@@ -215,14 +215,13 @@ struct SettingsView: View {
     }
 
     private var forgeDetail: String {
-        "A squash merge rewrites commits, so asking gh is the only way to see it. "
-            + "Off means only real merge commits and fast-forwards are noticed."
+        "Use gh to catch squash merges when T3 Code has no linked pull request. "
+            + "Turning this off keeps T3 Code and local Git checks active."
     }
 
     private var desktopAppDetail: String {
         let base =
-            "“Open in T3 Code” brings the desktop app forward instead of opening a browser tab. "
-            + "T3 Code has no deep link to a single thread, so it lands on whatever it was showing."
+            "Open the selected thread in the running T3 Code app instead of a browser tab."
         return T3CodeApp.isRunning ? base : base + " Not running right now, so the browser is used."
     }
 

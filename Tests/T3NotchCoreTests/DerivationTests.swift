@@ -17,125 +17,80 @@ struct DerivationTests {
 
     @Test func derivesApprovalsQuestionsPlanAndContext() throws {
         let detail: ThreadDetailSnapshot = try loadFixture("thread_detail")
-        let activities = detail.thread.activities
+        let projection = detail.projection
 
-        let approvals = derivePendingApprovals(from: activities)
+        let approvals = projection.approvals
         #expect(approvals.count == 1)
         #expect(approvals[0].requestId == "req_1")
         #expect(approvals[0].requestKind == "command")
         #expect(approvals[0].detail == "ls -la /tmp")
 
-        let inputs = derivePendingUserInputs(from: activities)
+        let inputs = projection.userInputs
         #expect(inputs.count == 1)
         #expect(inputs[0].questions.count == 1)
         #expect(inputs[0].questions[0].options.count == 2)
 
-        let plan = deriveActivePlanState(from: activities, latestTurnId: "turn_2")
+        let plan = projection.plan
         #expect(plan?.steps.count == 3)
         #expect(plan?.steps[1].status == .inProgress)
 
-        let context = deriveLatestContextWindowSnapshot(from: activities)
+        let context = projection.contextWindow
         #expect(context?.usedTokens == 42000)
         #expect(context?.maxTokens == 200000)
         #expect(context?.usedPercentage == 21)
 
-        let recent = deriveRecentActivity(from: activities)
+        let recent = projection.recentActivity()
         #expect(recent.count == 1)
         #expect(recent[0].label == "Running shell: ls")
         #expect(recent[0].isRunning)
     }
 
-    @Test func recentActivityFoldsStartedAndCompletedIntoOneRow() {
-        let activities = [
-            toolActivity(id: "1", kind: "tool.started", summary: "Ran command started", at: 0),
-            toolActivity(id: "2", kind: "tool.completed", summary: "Ran command", at: 1),
-            toolActivity(
-                id: "3",
-                kind: "tool.started",
-                summary: "Ran command started",
-                command: "npm test",
-                at: 2
-            ),
-        ]
-
-        let events = deriveRecentActivity(from: activities)
+    @Test func recentActivityFoldsStartedAndCompletedIntoOneRow() throws {
+        let projection = try toolProjection([
+            toolActivity(id: "1", ordinal: 1, status: "completed"),
+            toolActivity(id: "2", ordinal: 2, status: "running", command: "npm test"),
+        ])
+        let events = projection.recentActivity()
         #expect(events.count == 2)
-        // Lifecycle suffix stripped, shell wrapper unwrapped.
         #expect(events[0].label == "Ran command")
         #expect(events[0].detail == "git status --short")
         #expect(events[0].isRunning == false)
         #expect(events[0].kind == .command)
-        // Still-running work stays flagged.
         #expect(events[1].detail == "npm test")
         #expect(events[1].isRunning)
     }
 
-    @Test func recentActivityKeepsNewestAndNamesChangedFiles() {
-        var activities = (0..<7).map { index in
-            toolActivity(
-                id: "c\(index)",
-                kind: "tool.completed",
-                summary: "Ran command",
-                command: "step \(index)",
-                at: index
-            )
+    @Test func recentActivityKeepsNewestAndNamesChangedFiles() throws {
+        var items = (0..<7).map { index in
+            toolActivity(id: "c\(index)", ordinal: index, status: "completed", command: "step \(index)")
         }
-        // A file change reports its paths in the completion data, not `detail`.
-        activities.append(
-            ThreadActivity(
-                id: "f1",
-                tone: "tool",
-                kind: "tool.completed",
-                summary: "File change",
-                payload: .object([
-                    "itemType": .string("file_change"),
-                    "data": .object([
-                        "item": .object([
-                            "changes": .array([
-                                .object(["path": .string("/work/tree/app/src/Main.swift")]),
-                                .object(["path": .string("/work/tree/app/src/Other.swift")]),
-                            ])
-                        ])
-                    ]),
-                ]),
-                createdAt: timestamp(8)
-            )
-        )
-
-        let events = deriveRecentActivity(from: activities, relativeTo: "/work/tree")
+        items.append([
+            "id": "f1", "ordinal": 8, "type": "file_change", "status": "completed",
+            "updatedAt": timestamp(8), "fileName": "Main.swift",
+            "changes": [["path": "/work/tree/app/src/Main.swift"], ["path": "/work/tree/app/src/Other.swift"]],
+        ])
+        let events = try toolProjection(items).recentActivity(relativeTo: "/work/tree")
         #expect(events.count == 5)
         #expect(events.first?.detail == "step 3")
         #expect(events.last?.kind == .fileChange)
         #expect(events.last?.detail == "app/src/Main.swift +1")
     }
 
-    @Test func recentActivityFoldsPairsLoggedInTheSameMillisecond() {
-        // Fast commands log both events on the same timestamp, and the server
-        // sends no sequence number, so lifecycle order is the only tiebreak.
-        let completed = toolActivity(
-            id: "zzz-completed-sorts-first-by-id",
-            kind: "tool.completed",
-            summary: "Ran command",
-            at: 5
-        )
-        let started = toolActivity(
-            id: "aaa-started",
-            kind: "tool.started",
-            summary: "Ran command started",
-            at: 5
-        )
-
-        let events = deriveRecentActivity(from: [completed, started])
-        #expect(events.count == 1)
+    @Test func recentActivityFoldsPairsLoggedInTheSameMillisecond() throws {
+        let completed = toolActivity(id: "zzz", ordinal: 1, status: "completed")
+        let started = toolActivity(id: "aaa", ordinal: 2, status: "running")
+        let events = try toolProjection([started, completed]).recentActivity()
+        #expect(events.count == 2)
         #expect(events[0].isRunning == false)
+        #expect(events[1].isRunning)
     }
 
-    @Test func recentActivitySkipsToolUpdatedNoise() {
-        let activities = [
-            toolActivity(id: "1", kind: "tool.started", summary: "Ran command started", at: 0),
-            toolActivity(id: "2", kind: "tool.updated", summary: "Tool updated", at: 1),
-        ]
-        let events = deriveRecentActivity(from: activities)
+    @Test func recentActivitySkipsToolUpdatedNoise() throws {
+        let projection = try toolProjection([
+            toolActivity(id: "1", ordinal: 1, status: "running"),
+            ["id": "2", "type": "unknown", "status": "running", "ordinal": 2, "updatedAt": timestamp(1)],
+        ])
+        let events = projection.recentActivity()
         #expect(events.count == 1)
         #expect(events[0].label == "Ran command")
     }
@@ -157,15 +112,10 @@ struct DerivationTests {
             projectId: "p",
             title: "x",
             modelSelection: ModelSelection(model: "m"),
-            latestTurn: LatestTurn(
-                turnId: "turn",
-                state: "interrupted",
-                completedAt: "2026-07-26T15:00:00.000Z"
-            ),
-            updatedAt: "2026-07-26T15:00:00.000Z",
-            session: Session(status: "stopped"),
-            hasPendingApprovals: false,
-            hasPendingUserInput: false
+            status: "interrupted",
+            latestRunId: "turn",
+            latestRunCompletedAt: "2026-07-26T15:00:00.000Z",
+            updatedAt: "2026-07-26T15:00:00.000Z"
         )
         #expect(resolveThreadAwarenessPhase(thread) == .completed)
     }
@@ -176,9 +126,9 @@ struct DerivationTests {
             projectId: "p",
             title: "Finished work",
             modelSelection: ModelSelection(model: "m"),
+            status: "idle",
             updatedAt: "2026-07-27T15:33:31.475Z",
-            settledAt: "2026-07-27T15:33:31.475Z",
-            session: Session(status: "stopped")
+            settledAt: "2026-07-27T15:33:31.475Z"
         )
 
         #expect(resolveThreadAwarenessPhase(thread) == .completed)
@@ -205,54 +155,37 @@ struct DerivationTests {
         )
     }
 
-    @Test func resolvesApprovalWhenActivityResolved() {
-        let activities = [
-            ThreadActivity(
-                id: "1",
-                kind: "approval.requested",
-                summary: "ask",
-                payload: .object([
-                    "requestId": .string("r1"),
-                    "requestKind": .string("command"),
-                ]),
-                sequence: 1,
-                createdAt: "2026-07-26T15:00:00.000Z"
-            ),
-            ThreadActivity(
-                id: "2",
-                kind: "approval.resolved",
-                summary: "done",
-                payload: .object([
-                    "requestId": .string("r1"),
-                ]),
-                sequence: 2,
-                createdAt: "2026-07-26T15:00:01.000Z"
-            ),
-        ]
-        #expect(derivePendingApprovals(from: activities).isEmpty)
+    @Test func resolvesApprovalWhenActivityResolved() throws {
+        let detail: ThreadDetailSnapshot = try loadFixture("thread_detail")
+        let request = try #require(detail.projection.runtimeRequests.first)
+        for status in ["resolved", "expired", "cancelled"] {
+            let updated = ThreadProjection(
+                thread: detail.projection.thread,
+                runtimeRequests: [.init(id: request.id, status: status, createdAt: request.createdAt,
+                                        responseCapability: request.responseCapability)],
+                turnItems: detail.projection.turnItems,
+                providerTurns: []
+            )
+            #expect(updated.approvals.isEmpty)
+        }
     }
 }
 
-/// Tool lifecycle activity shaped like the server's: commands carry their shell
-/// wrapper in `payload.detail`.
+private func toolProjection(_ items: [[String: Any]]) throws -> ThreadProjection {
+    let data = try JSONSerialization.data(withJSONObject: [
+        "thread": ["id": "thread", "projectId": "project"],
+        "runtimeRequests": [], "turnItems": items, "providerTurns": [],
+    ])
+    return try JSONDecoder().decode(ThreadProjection.self, from: data)
+}
+
 private func toolActivity(
-    id: String,
-    kind: String,
-    summary: String,
-    command: String = "git status --short",
-    at second: Int
-) -> ThreadActivity {
-    ThreadActivity(
-        id: id,
-        tone: "tool",
-        kind: kind,
-        summary: summary,
-        payload: .object([
-            "itemType": .string("command_execution"),
-            "detail": .string("/bin/zsh -lc \"\(command)\""),
-        ]),
-        createdAt: timestamp(second)
-    )
+    id: String, ordinal: Int, status: String, command: String = "git status --short"
+) -> [String: Any] {
+    [
+        "id": id, "type": "command_execution", "status": status, "ordinal": ordinal,
+        "title": "Ran command", "input": "/bin/zsh -lc \"\(command)\"", "updatedAt": timestamp(5),
+    ]
 }
 
 private func timestamp(_ second: Int) -> String {
