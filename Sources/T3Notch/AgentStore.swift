@@ -79,7 +79,7 @@ final class AgentStore {
     private var isCheckingMerges = false
     private var previousAttentionKeys: Set<String> = []
     private var attentionSound: NSSound?
-    private let reviewStore = ReviewedCompletionStore()
+    private let reviewStore: ReviewedCompletionStore
     private let settings: SettingsStore
     private var mergeWatcher: MergeWatcher
     private var mergeTimer: Timer?
@@ -89,9 +89,10 @@ final class AgentStore {
     private var reviewBaselines: Set<EnvironmentID> = []
     private var reviewRevision = 0
 
-    init(settings: SettingsStore) {
+    init(settings: SettingsStore, reviewStore: ReviewedCompletionStore = ReviewedCompletionStore()) {
         let usesForge = settings.values.askForgeForMerges
         self.settings = settings
+        self.reviewStore = reviewStore
         watcherUsesForge = usesForge
         mergeWatcher = MergeWatcher(forge: usesForge ? .gh : .disabled)
         observeCoordinator()
