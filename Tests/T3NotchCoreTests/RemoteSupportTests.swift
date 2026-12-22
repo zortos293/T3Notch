@@ -454,7 +454,11 @@ struct RemoteSupportTests {
             }
         )
         let transport = PollingTransport(
-            client: T3HTTPClient(endpoint: ServerEndpoint(), token: "test", session: session),
+            client: T3HTTPClient(
+                endpoint: ServerEndpoint(),
+                authorizer: BearerHTTPAuthorizer(token: "test"),
+                session: session
+            ),
             configuration: configuration
         )
         defer {
