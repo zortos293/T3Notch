@@ -151,26 +151,18 @@ final class AgentStore {
         default: return false
         }
         guard thread.settledAt == nil else { return false }
-        return !reviewStore.contains(completionKey(for: thread))
+        return !reviewStore.contains(thread)
     }
 
     var threadsAwaitingReview: [ThreadShell] {
         threads.filter { awaitsReview($0) }
     }
 
-    /// Identifies one completion, so a fresh run after a review surfaces again
-    /// while a mere `updatedAt` bump does not. Keyed on the turn id rather than
-    /// `completedAt`, whose second granularity can collide across turns.
-    private func completionKey(for thread: ThreadShell) -> String {
-        let marker = thread.latestRunId ?? thread.latestRunCompletedAt ?? "idle"
-        return "\(thread.id):\(marker)"
-    }
-
     /// Marks a finished agent as seen and drops it from the notch.
     func markReviewed(_ thread: ThreadShell) {
         // Acting on the thread means the banner has served its purpose.
         dismissCelebration()
-        reviewStore.insert(completionKey(for: thread))
+        reviewStore.insert(thread)
         reviewRevision &+= 1
         if focusedThreadId == thread.id {
             replaceFocusedThread(
@@ -330,22 +322,22 @@ final class AgentStore {
     /// `t3code://` but only ever reveals its window on a second instance, so there
     /// is no deep link to a single thread. Bringing it forward beats opening a
     /// duplicate of the same thread in a browser tab.
-    func openInT3Code(_ thread: ThreadShell) {
+    func openInT3Code(_ thread: ThreadShell, open: (URL) -> Bool = { NSWorkspace.shared.open($0) }) {
         guard let scoped = scopedThreads[thread.id],
               let snapshot = snapshotsByEnvironment[scoped.environmentID]
         else {
-            markReviewed(thread)
+            if isDemoRunning { markReviewed(thread) }
             return
         }
         if settings.values.openInDesktopApp,
            let desktop = T3CodeApp.threadBaseURL,
-           NSWorkspace.shared.open(scoped.link(baseURL: desktop))
+           open(scoped.link(baseURL: desktop))
         {
             markReviewed(thread)
             return
         }
-        guard let baseURL = snapshot.profile.directEndpoint?.baseURL else { return }
-        NSWorkspace.shared.open(scoped.link(baseURL: baseURL))
+        guard let baseURL = snapshot.profile.directEndpoint?.baseURL,
+              open(scoped.link(baseURL: baseURL)) else { return }
         markReviewed(thread)
     }
 
@@ -962,7 +954,7 @@ final class AgentStore {
         }
     }
 
-    private func applyEnvironmentEvent(_ event: EnvironmentEvent) async {
+    func applyEnvironmentEvent(_ event: EnvironmentEvent) async {
         switch event {
         case let .snapshot(snapshot):
             snapshotsByEnvironment[snapshot.profile.environmentID] = snapshot
@@ -1002,7 +994,7 @@ final class AgentStore {
                 where environmentID(for: thread) == changedEnvironment
                     && resolveThreadAwarenessPhase(thread) == .completed
             {
-                reviewStore.insert(completionKey(for: thread))
+                reviewStore.insert(thread)
             }
         }
 
@@ -1404,11 +1396,35 @@ final class ReviewedCompletionStore {
         keys = defaults.stringArray(forKey: key) ?? []
     }
 
-    func contains(_ completionKey: String) -> Bool {
-        keys.contains(completionKey)
+    /// Identifies one completion, so a fresh run after a review surfaces again
+    /// while a mere `updatedAt` bump does not. Keyed on the turn id rather than
+    /// `completedAt`, whose second granularity can collide across turns.
+    private func completionKey(for thread: ThreadShell) -> String {
+        let marker = thread.latestRunId ?? thread.latestRunCompletedAt ?? "idle"
+        return "\(thread.id):\(marker)"
     }
 
-    func insert(_ completionKey: String) {
+    func contains(_ thread: ThreadShell) -> Bool {
+        let completionKey = completionKey(for: thread)
+        if resolveThreadAwarenessPhase(thread) == .failed {
+            return defaults.string(forKey: "reviewedFailure.\(thread.id)") == completionKey
+        }
+        return keys.contains(completionKey)
+    }
+
+    func insert(_ thread: ThreadShell) {
+        let completionKey = completionKey(for: thread)
+        let failureKey = "reviewedFailure.\(thread.id)"
+        switch resolveThreadAwarenessPhase(thread) {
+        case .failed:
+            defaults.set(completionKey, forKey: failureKey)
+            return
+        case .completed:
+            if defaults.object(forKey: failureKey) != nil {
+                defaults.removeObject(forKey: failureKey)
+            }
+        default: return
+        }
         guard !keys.contains(completionKey) else { return }
         keys.append(completionKey)
         if keys.count > limit {

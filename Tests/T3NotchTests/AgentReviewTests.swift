@@ -1,7 +1,7 @@
 import Foundation
 import Testing
 @testable import T3Notch
-import T3NotchCore
+@testable import T3NotchCore
 
 @MainActor
 @Suite("Agent review")
@@ -13,15 +13,22 @@ struct AgentReviewTests {
     )
 
     @Test(arguments: [true, false])
-    func failuresStayUntilHandled(keepFinished: Bool) throws {
+    func failuresStayUntilHandled(keepFinished: Bool) async throws {
         let suite = UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let settings = SettingsStore(defaults: defaults)
         settings.set(\.keepFinishedUntilReviewed, to: keepFinished)
+        settings.set(\.openInDesktopApp, to: false)
         let store = AgentStore(settings: settings, reviewStore: ReviewedCompletionStore(defaults: defaults))
-        var thread = self.thread
-        store.threads = [thread]
+        let profile = EnvironmentProfile(
+            environmentID: EnvironmentID("local"), label: "Local", directEndpoint: ServerEndpoint(), source: .local
+        )
+        await store.applyEnvironmentEvent(.snapshot(EnvironmentSnapshot(
+            profile: profile, descriptor: nil, connectionState: .connected,
+            shell: ShellSnapshot(snapshotSequence: 1, projects: [], threads: [self.thread])
+        )))
+        var thread = try #require(store.threads.first)
         #expect(store.activeThreads == [thread])
         #expect(store.awaitsReview(thread))
 
@@ -34,7 +41,9 @@ struct AgentReviewTests {
         store.threads = [thread]
         #expect(store.activeThreads == [thread])
         #expect(store.awaitsReview(thread))
-        store.openInT3Code(thread)
+        store.openInT3Code(thread) { _ in false }
+        #expect(store.activeThreads == [thread])
+        store.openInT3Code(thread) { _ in true }
         #expect(store.activeThreads.isEmpty)
         #expect(!store.awaitsReview(thread))
 
@@ -43,6 +52,23 @@ struct AgentReviewTests {
         store.threads = [thread]
         #expect(store.activeThreads.isEmpty)
         #expect(!store.awaitsReview(thread))
+    }
+
+    @Test func currentFailureStaysDismissedAcrossHistoryRollover() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = SettingsStore(defaults: defaults)
+        let store = AgentStore(settings: settings, reviewStore: ReviewedCompletionStore(defaults: defaults))
+        store.markReviewed(thread)
+        var completed = thread
+        completed.status = "completed"
+        for index in 0...400 {
+            completed.id = "other-\(index)"
+            store.markReviewed(completed)
+        }
+        let reloaded = AgentStore(settings: settings, reviewStore: ReviewedCompletionStore(defaults: defaults))
+        #expect(!reloaded.awaitsReview(thread))
     }
 
     @Test func completedRunsRespectPreferenceAndVisits() throws {
