@@ -21,6 +21,10 @@ let package = Package(
             path: "Sources/T3Notch"
         ),
         .testTarget(
+            name: "T3NotchTests",
+            dependencies: ["T3Notch", "T3NotchCore"]
+        ),
+        .testTarget(
             name: "T3NotchCoreTests",
             dependencies: ["T3NotchCore"],
             path: "Tests/T3NotchCoreTests",
